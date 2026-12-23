@@ -32,6 +32,7 @@ import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.ArrowUpward
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Cloud
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Directions
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Explore
@@ -42,6 +43,7 @@ import androidx.compose.material.icons.outlined.Restaurant
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.SkipNext
+import androidx.compose.material.icons.outlined.SwapHoriz
 import androidx.compose.material.icons.outlined.WaterDrop
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material.icons.outlined.WbSunny
@@ -221,6 +223,8 @@ fun GroupItinerarySection(
     onUpdateItem: (String, UpdateItineraryItemRequest, () -> Unit, (String) -> Unit) -> Unit,
     onUpdateStatus: (ItineraryItem, ItineraryItemStatus) -> Unit,
     onReorderItem: (Int, Int, Int) -> Unit,
+    onDeleteItem: (String) -> Unit = {},
+    onMoveItemToDay: (ItineraryItem, Int, () -> Unit, (String) -> Unit) -> Unit = { _, _, _, _ -> },
     onImportFromPdf: () -> Unit = {}
 ) {
     val canManage = currentUserRole.canManageItineraryAndMovement()
@@ -236,6 +240,8 @@ fun GroupItinerarySection(
     var addDialogPresetTypeName by rememberSaveable { mutableStateOf(ItineraryItemType.PLACE.name) }
     val addDialogPresetType = ItineraryItemType.entries.firstOrNull { it.name == addDialogPresetTypeName } ?: ItineraryItemType.PLACE
     var editingItemId by rememberSaveable { mutableStateOf<String?>(null) }
+    var deletingItemId by rememberSaveable { mutableStateOf<String?>(null) }
+    var movingItemId by rememberSaveable { mutableStateOf<String?>(null) }
     var showDestinationPicker by rememberSaveable { mutableStateOf(false) }
 
     val activeDay = days.firstOrNull { it.dayNumber == selectedDay }
@@ -379,6 +385,8 @@ fun GroupItinerarySection(
                     onMarkSkipped = { onUpdateStatus(item, ItineraryItemStatus.SKIPPED) },
                     onMarkPlanned = { onUpdateStatus(item, ItineraryItemStatus.PLANNED) },
                     onEdit = { editingItemId = item.id },
+                    onMoveDay = { movingItemId = item.id },
+                    onDelete = { deletingItemId = item.id },
                     onMoveUp = { onReorderItem(selectedDay, index, -1) },
                     onMoveDown = { onReorderItem(selectedDay, index, 1) }
                 )
@@ -419,6 +427,58 @@ fun GroupItinerarySection(
             onSaveNew = { _, _, _, _, _, _, _, _, _, _ -> },
             onSaveEdit = { id, req, onSuccess, onError ->
                 onUpdateItem(id, req, onSuccess, onError)
+            }
+        )
+    }
+
+    val movingItem = remember(movingItemId, days) {
+        movingItemId?.let { id -> days.flatMap { it.items }.firstOrNull { it.id == id } }
+    }
+    movingItem?.let { item ->
+        MoveItineraryItemDialog(
+            item = item,
+            availableDayNumbers = availableDayNumbers,
+            isSubmitting = isBusy,
+            onDismiss = { movingItemId = null },
+            onMove = { targetDay, onSuccess, onError ->
+                onMoveItemToDay(
+                    item,
+                    targetDay,
+                    {
+                        selectedDay = targetDay
+                        onSuccess()
+                    },
+                    onError
+                )
+            }
+        )
+    }
+
+    val deletingItem = remember(deletingItemId, days) {
+        deletingItemId?.let { id -> days.flatMap { it.items }.firstOrNull { it.id == id } }
+    }
+    deletingItem?.let { item ->
+        AlertDialog(
+            onDismissRequest = { if (!isBusy) deletingItemId = null },
+            containerColor = CardBackground,
+            title = { Text("Delete Stop?", color = MainText, fontWeight = FontWeight.Bold) },
+            text = { Text("Remove \"${item.title}\" from Day ${item.dayNumber}?", color = SecondaryText) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDeleteItem(item.id)
+                        deletingItemId = null
+                    },
+                    enabled = !isBusy,
+                    modifier = Modifier.testTag("confirm_delete_itinerary_${item.id}")
+                ) {
+                    Text("Delete", color = DangerRed, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingItemId = null }, enabled = !isBusy) {
+                    Text("Cancel", color = SecondaryText)
+                }
             }
         )
     }
@@ -682,6 +742,8 @@ private fun ItineraryItemCard(
     onMarkSkipped: () -> Unit,
     onMarkPlanned: () -> Unit,
     onEdit: () -> Unit,
+    onMoveDay: () -> Unit,
+    onDelete: () -> Unit,
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit
 ) {
@@ -811,7 +873,7 @@ private fun ItineraryItemCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(0.dp)) {
                     IconButton(
                         onClick = onMarkCompleted,
                         enabled = !isBusy && item.parsedStatus != ItineraryItemStatus.COMPLETED,
@@ -847,6 +909,28 @@ private fun ItineraryItemCard(
                             tint = PrimaryIndigo
                         )
                     }
+                    IconButton(
+                        onClick = onMoveDay,
+                        enabled = !isBusy,
+                        modifier = Modifier.testTag("itinerary_move_day_${item.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.SwapHoriz,
+                            contentDescription = "Move stop to another day",
+                            tint = PrimaryIndigo
+                        )
+                    }
+                    IconButton(
+                        onClick = onDelete,
+                        enabled = !isBusy,
+                        modifier = Modifier.testTag("itinerary_delete_${item.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.DeleteOutline,
+                            contentDescription = "Delete stop",
+                            tint = DangerRed
+                        )
+                    }
                 }
 
                 Row {
@@ -874,6 +958,89 @@ private fun ItineraryItemCard(
             }
         }
     }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MoveItineraryItemDialog(
+    item: ItineraryItem,
+    availableDayNumbers: List<Int>,
+    isSubmitting: Boolean,
+    onDismiss: () -> Unit,
+    onMove: (Int, () -> Unit, (String) -> Unit) -> Unit
+) {
+    val maxDay = availableDayNumbers.maxOrNull() ?: item.dayNumber
+    val quickDays = remember(availableDayNumbers, maxDay) {
+        (availableDayNumbers + (maxDay + 1)).distinct().sorted()
+    }
+    var targetDayText by rememberSaveable(item.id) {
+        mutableStateOf((quickDays.firstOrNull { it != item.dayNumber } ?: (item.dayNumber + 1)).toString())
+    }
+    var errorText by rememberSaveable(item.id) { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = { if (!isSubmitting) onDismiss() },
+        properties = DialogProperties(
+            dismissOnBackPress = !isSubmitting,
+            dismissOnClickOutside = !isSubmitting
+        ),
+        containerColor = CardBackground,
+        title = { Text("Move to Another Day", color = MainText, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (errorText != null) ErrorBanner(message = errorText!!, onDismiss = { errorText = null })
+                Text(
+                    text = "Move \"${item.title}\" from Day ${item.dayNumber} to:",
+                    style = MaterialTheme.typography.bodyMedium.copy(color = SecondaryText)
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    quickDays.filter { it != item.dayNumber }.forEach { dayNum ->
+                        FilterChip(
+                            selected = targetDayText.toIntOrNull() == dayNum,
+                            onClick = { targetDayText = dayNum.toString(); errorText = null },
+                            label = { Text("Day $dayNum") },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = PrimaryIndigoSoft,
+                                selectedLabelColor = PrimaryIndigo
+                            )
+                        )
+                    }
+                }
+                TravelTextField(
+                    value = targetDayText,
+                    onValueChange = { targetDayText = it.filter { ch -> ch.isDigit() }; errorText = null },
+                    label = "Target Day Number (1–60)",
+                    placeholder = "2",
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    testTag = "move_day_number_input"
+                )
+            }
+        },
+        confirmButton = {
+            PrimaryButton(
+                text = "Move Stop",
+                isLoading = isSubmitting,
+                enabled = !isSubmitting,
+                onClick = {
+                    val day = targetDayText.toIntOrNull()
+                    when {
+                        day == null || day !in 1..60 -> errorText = "Enter a day number between 1 and 60."
+                        day == item.dayNumber -> errorText = "Choose a different day than Day ${item.dayNumber}."
+                        else -> {
+                            errorText = null
+                            onMove(day, onDismiss) { err -> errorText = err }
+                        }
+                    }
+                },
+                testTag = "confirm_move_day_button"
+            )
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !isSubmitting) {
+                Text("Cancel", color = SecondaryText)
+            }
+        }
+    )
 }
 
 @OptIn(ExperimentalLayoutApi::class)

@@ -111,7 +111,7 @@ class TravelPlannerRobolectricTest {
                         onUpdateMemberRole = { _, _ -> },
                         onRemoveMember = {},
                         onToggleAutoApprove = {},
-                        onAddExpense = { _, _, _, _, _, _, _, _ -> },
+                        onAddExpense = { _, _, _, _, _, _, _, _, _, _ -> },
                         onApproveExpense = {},
                         onRejectExpense = { _, _, _, _ -> },
                         onOpenReceipt = {},

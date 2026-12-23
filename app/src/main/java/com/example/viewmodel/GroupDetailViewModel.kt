@@ -35,6 +35,7 @@ import com.example.data.models.PollResultsVisibility
 import com.example.data.models.ReceiptAttachmentDraft
 import com.example.data.models.Settlement
 import com.example.data.models.SettlementSuggestion
+import com.example.data.models.SplitType
 import com.example.data.models.StartMovementRequest
 import com.example.data.models.SyncStatusMetadata
 import com.example.data.models.TaskPriority
@@ -91,6 +92,10 @@ data class GroupDetailUiState(
     val activeMovement: MovementRecord? = null,
     val movementHistory: List<MovementRecord> = emptyList(),
     val chatMessages: List<ChatMessage> = emptyList(),
+    val chatLimit: Int = 50,
+    val hasMoreChatMessages: Boolean = false,
+    val isLoadingMoreChat: Boolean = false,
+    val currentUserId: String = "",
     val polls: List<Poll> = emptyList(),
     val analytics: GroupAnalytics? = null,
     val activities: List<ActivityLog> = emptyList(),
@@ -125,7 +130,9 @@ class GroupDetailViewModel(
     val uiState: StateFlow<GroupDetailUiState> = _uiState.asStateFlow()
 
     private var groupObservationJob: Job? = null
+    private var chatObservationJob: Job? = null
     private var commentsObservationJob: Job? = null
+    private val chatLimitFlow = MutableStateFlow(50L)
     private var lastWeatherQueryKey: String = ""
     private val autoClosedPollIds = mutableSetOf<String>()
 
@@ -161,13 +168,17 @@ class GroupDetailViewModel(
             lastWeatherQueryKey = ""
             autoClosedPollIds.clear()
             commentsObservationJob?.cancel()
+            chatObservationJob?.cancel()
+            chatLimitFlow.value = 50L
         }
+        val uid = repository.currentUserId().orEmpty()
         _uiState.update {
             if (!isNewGroup && it.group != null) {
-                it.copy(errorMessage = null, successMessage = null)
+                it.copy(currentUserId = uid, errorMessage = null, successMessage = null)
             } else {
                 GroupDetailUiState(
                     groupId = groupId,
+                    currentUserId = uid,
                     isLoading = true,
                     isOnline = it.isOnline,
                     syncStatus = it.syncStatus
@@ -186,23 +197,52 @@ class GroupDetailViewModel(
 
     private fun startObservingGroup(groupId: String) {
         groupObservationJob?.cancel()
+        chatObservationJob?.cancel()
         groupObservationJob = viewModelScope.launch {
             val sharedGroupFlow = repository.observeGroup(groupId)
                 .safeCatch("groups/$groupId", null, isSubcollection = false)
                 .shareIn(this, SharingStarted.Eagerly, replay = 1)
 
-            // Attach subcollection listeners only once parent group read access is confirmed.
-            // Using distinctUntilChanged on (group != null) guarantees normal group field updates
-            // (like totalExpenses) never restart the 12 subcollection listeners.
-            val subcollectionsFlow = sharedGroupFlow
+            val hasAccessFlow = sharedGroupFlow
                 .map { it != null }
                 .distinctUntilChanged()
+
+            // Observe chat messages independently so bumping chatLimit only restarts the chat query,
+            // never the other 11 subcollection listeners.
+            chatObservationJob?.cancel()
+            chatObservationJob = viewModelScope.launch {
+                combine(hasAccessFlow, chatLimitFlow) { hasAccess, limit -> hasAccess to limit }
+                    .flatMapLatest { (hasAccess, limit) ->
+                        if (!hasAccess) {
+                            flowOf(emptyList<ChatMessage>() to limit)
+                        } else {
+                            repository.observeGroupChatMessages(groupId, limit)
+                                .safeCatch("groups/$groupId/messages", emptyList())
+                                .map { msgs -> msgs to limit }
+                        }
+                    }
+                    .collect { (msgs, limit) ->
+                        _uiState.update {
+                            it.copy(
+                                chatMessages = msgs,
+                                chatLimit = limit.toInt(),
+                                hasMoreChatMessages = msgs.size >= limit.toInt(),
+                                isLoadingMoreChat = false
+                            )
+                        }
+                    }
+            }
+
+            // Attach subcollection listeners only once parent group read access is confirmed.
+            // Using distinctUntilChanged on (group != null) guarantees normal group field updates
+            // (like totalExpenses) never restart the subcollection listeners.
+            val subcollectionsFlow = hasAccessFlow
                 .flatMapLatest { hasGroupAccess ->
                     if (!hasGroupAccess) {
                         flowOf(
                             Triple(
                                 CoreSubcollectionSnapshot(emptyList(), emptyList(), emptyList()),
-                                SecondaryGroupSnapshot(emptyList(), emptyList(), emptyList(), emptyList(), emptyList()),
+                                SecondaryGroupSnapshot(emptyList(), emptyList(), emptyList(), emptyList()),
                                 EnhancedGroupSnapshot(null, emptyList(), emptyList(), emptyList())
                             )
                         )
@@ -218,11 +258,10 @@ class GroupDetailViewModel(
                         val secondaryFlow = combine(
                             repository.observeGroupItinerary(groupId).safeCatch("groups/$groupId/itinerary", emptyList()),
                             repository.observeGroupMovements(groupId).safeCatch("groups/$groupId/movements", emptyList()),
-                            repository.observeGroupChatMessages(groupId).safeCatch("groups/$groupId/messages", emptyList()),
                             repository.observeGroupPolls(groupId).safeCatch("groups/$groupId/polls", emptyList()),
                             repository.observeGroupActivities(groupId).safeCatch("groups/$groupId/activities", emptyList())
-                        ) { itinerary, movements, chat, polls, activities ->
-                            SecondaryGroupSnapshot(itinerary, movements, chat, polls, activities)
+                        ) { itinerary, movements, polls, activities ->
+                            SecondaryGroupSnapshot(itinerary, movements, polls, activities)
                         }
 
                         val enhancedFlow = combine(
@@ -301,7 +340,6 @@ class GroupDetailViewModel(
                         itineraryDays = itineraryDays,
                         activeMovement = activeMovement,
                         movementHistory = historyMovements,
-                        chatMessages = sec.chat,
                         polls = sec.polls,
                         analytics = analytics,
                         activities = sec.activities,
@@ -404,7 +442,6 @@ class GroupDetailViewModel(
     private data class SecondaryGroupSnapshot(
         val itinerary: List<ItineraryItem>,
         val movements: List<MovementRecord>,
-        val chat: List<ChatMessage>,
         val polls: List<Poll>,
         val activities: List<ActivityLog>
     )
@@ -695,6 +732,86 @@ class GroupDetailViewModel(
         }
     }
 
+    fun leaveGroup(
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        val groupId = _uiState.value.groupId
+        if (_uiState.value.currentUserRole == GroupRole.ADMIN) {
+            val msg = "Admins cannot leave the group. Transfer ownership first or delete the group."
+            _uiState.update { it.copy(errorMessage = msg) }
+            onError(msg)
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.leaveGroup(groupId)
+                .onSuccess {
+                    _uiState.update { it.copy(isBusy = false, successMessage = "You left the group.") }
+                    onSuccess()
+                }
+                .onFailure { err ->
+                    val msg = err.message ?: "Could not leave group."
+                    _uiState.update { it.copy(isBusy = false, errorMessage = msg) }
+                    onError(msg)
+                }
+        }
+    }
+
+    fun transferOwnership(
+        newAdminUid: String,
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        val groupId = _uiState.value.groupId
+        if (!_uiState.value.currentUserRole.canManageRoles()) {
+            val msg = "Only the group Admin can transfer ownership."
+            _uiState.update { it.copy(errorMessage = msg) }
+            onError(msg)
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.transferOwnership(groupId, newAdminUid)
+                .onSuccess {
+                    _uiState.update { it.copy(isBusy = false, successMessage = "Ownership transferred.") }
+                    onSuccess()
+                }
+                .onFailure { err ->
+                    val msg = err.message ?: "Could not transfer ownership."
+                    _uiState.update { it.copy(isBusy = false, errorMessage = msg) }
+                    onError(msg)
+                }
+        }
+    }
+
+    fun deleteGroup(
+        confirmName: String,
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        val groupId = _uiState.value.groupId
+        if (!_uiState.value.currentUserRole.canCompleteTrip()) {
+            val msg = "Only the group Admin can delete this group."
+            _uiState.update { it.copy(errorMessage = msg) }
+            onError(msg)
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.deleteGroup(groupId, confirmName)
+                .onSuccess {
+                    _uiState.update { it.copy(isBusy = false, successMessage = "Group deleted.") }
+                    onSuccess()
+                }
+                .onFailure { err ->
+                    val msg = err.message ?: "Could not delete group."
+                    _uiState.update { it.copy(isBusy = false, errorMessage = msg) }
+                    onError(msg)
+                }
+        }
+    }
+
     fun toggleAutoApproveExpenses(enabled: Boolean) {
         val groupId = _uiState.value.groupId
         if (!_uiState.value.currentUserRole.canChangeAutoApprove()) {
@@ -730,6 +847,8 @@ class GroupDetailViewModel(
         category: ExpenseCategory,
         paidById: String,
         splitBetweenIds: List<String>,
+        splitType: SplitType = SplitType.EQUAL,
+        splitInputs: Map<String, Double> = emptyMap(),
         receiptDraft: ReceiptAttachmentDraft? = null,
         onSuccess: () -> Unit = {},
         onError: (String) -> Unit = {}
@@ -738,6 +857,18 @@ class GroupDetailViewModel(
         if (_uiState.value.isSubmittingExpense) return
         if (description.isBlank() || amount <= 0.0 || splitBetweenIds.isEmpty()) {
             val msg = "Provide a description, valid ₹ amount, and at least one member to split with."
+            _uiState.update { it.copy(errorMessage = msg) }
+            onError(msg)
+            return
+        }
+        val splitCheck = TravelFinanceCalculator.computeSplitPaise(
+            amountPaise = TravelFinanceCalculator.toPaise(amount),
+            participants = splitBetweenIds,
+            splitType = splitType,
+            inputs = splitInputs
+        )
+        if (splitCheck.isFailure) {
+            val msg = splitCheck.exceptionOrNull()?.message ?: "Invalid split configuration."
             _uiState.update { it.copy(errorMessage = msg) }
             onError(msg)
             return
@@ -752,6 +883,8 @@ class GroupDetailViewModel(
                     category = category.apiValue,
                     paidById = paidById,
                     splitBetween = splitBetweenIds,
+                    splitType = splitType,
+                    splitInputs = splitInputs,
                     currency = Formatters.DEFAULT_CURRENCY_CODE,
                     receiptDraft = receiptDraft
                 )
@@ -772,6 +905,99 @@ class GroupDetailViewModel(
                 _uiState.update { it.copy(isBusy = false, isSubmittingExpense = false, errorMessage = msg) }
                 onError(msg)
             }
+        }
+    }
+
+    fun updateExpense(
+        expenseId: String,
+        description: String,
+        amount: Double,
+        category: ExpenseCategory,
+        paidById: String,
+        splitBetweenIds: List<String>,
+        splitType: SplitType = SplitType.EQUAL,
+        splitInputs: Map<String, Double> = emptyMap(),
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        val groupId = _uiState.value.groupId
+        if (_uiState.value.isSubmittingExpense) return
+        if (description.isBlank() || amount <= 0.0 || splitBetweenIds.isEmpty()) {
+            val msg = "Provide a description, valid ₹ amount, and at least one member to split with."
+            _uiState.update { it.copy(errorMessage = msg) }
+            onError(msg)
+            return
+        }
+        val splitCheck = TravelFinanceCalculator.computeSplitPaise(
+            amountPaise = TravelFinanceCalculator.toPaise(amount),
+            participants = splitBetweenIds,
+            splitType = splitType,
+            inputs = splitInputs
+        )
+        if (splitCheck.isFailure) {
+            val msg = splitCheck.exceptionOrNull()?.message ?: "Invalid split configuration."
+            _uiState.update { it.copy(errorMessage = msg) }
+            onError(msg)
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, isSubmittingExpense = true, errorMessage = null, successMessage = null) }
+            repository.updateExpense(
+                groupId = groupId,
+                expenseId = expenseId,
+                request = CreateExpenseRequest(
+                    description = description.trim(),
+                    amount = amount,
+                    category = category.apiValue,
+                    paidById = paidById,
+                    splitBetween = splitBetweenIds,
+                    splitType = splitType,
+                    splitInputs = splitInputs,
+                    currency = Formatters.DEFAULT_CURRENCY_CODE
+                )
+            ).onSuccess {
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        isSubmittingExpense = false,
+                        successMessage = FirestoreWriteHelper.successMessage("Expense updated.", it.isOnline)
+                    )
+                }
+                onSuccess()
+            }.onFailure { err ->
+                val msg = err.message ?: "Failed to update expense."
+                _uiState.update { it.copy(isBusy = false, isSubmittingExpense = false, errorMessage = msg) }
+                onError(msg)
+            }
+        }
+    }
+
+    fun deleteExpense(
+        expense: Expense,
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        val groupId = _uiState.value.groupId
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.deleteExpense(groupId, expense.id, expense.receiptId)
+                .onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            activeCommentsExpense = if (it.activeCommentsExpense?.id == expense.id) null else it.activeCommentsExpense,
+                            activeReceiptExpense = if (it.activeReceiptExpense?.id == expense.id) null else it.activeReceiptExpense,
+                            activeReceipt = if (it.activeReceiptExpense?.id == expense.id) null else it.activeReceipt,
+                            successMessage = "Expense deleted."
+                        )
+                    }
+                    onSuccess()
+                }
+                .onFailure { err ->
+                    val msg = err.message ?: "Failed to delete expense."
+                    _uiState.update { it.copy(isBusy = false, errorMessage = msg) }
+                    onError(msg)
+                }
         }
     }
 
@@ -1197,6 +1423,74 @@ class GroupDetailViewModel(
         }
     }
 
+    fun deleteItineraryItem(itemId: String) {
+        val groupId = _uiState.value.groupId
+        if (!_uiState.value.currentUserRole.canManageItineraryAndMovement()) {
+            _uiState.update { it.copy(errorMessage = "Only Admin or Co-admin can delete itinerary stops.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.deleteItineraryItem(groupId, itemId)
+                .onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            successMessage = FirestoreWriteHelper.successMessage("Itinerary stop deleted.", it.isOnline)
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isBusy = false, errorMessage = err.message ?: "Could not delete stop.") }
+                }
+        }
+    }
+
+    fun moveItineraryItemToDay(
+        item: ItineraryItem,
+        targetDay: Int,
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        val groupId = _uiState.value.groupId
+        if (!_uiState.value.currentUserRole.canManageItineraryAndMovement()) {
+            val msg = "Only Admin or Co-admin can move itinerary stops."
+            _uiState.update { it.copy(errorMessage = msg) }
+            onError(msg)
+            return
+        }
+        val safeDay = targetDay.coerceIn(1, 60)
+        if (safeDay == item.dayNumber) {
+            onSuccess()
+            return
+        }
+        val targetOrder = _uiState.value.itineraryDays
+            .firstOrNull { it.dayNumber == safeDay }
+            ?.items?.size ?: 0
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.updateItineraryItem(
+                groupId,
+                item.id,
+                UpdateItineraryItemRequest(dayNumber = safeDay, order = targetOrder)
+            )
+                .onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            successMessage = FirestoreWriteHelper.successMessage("Moved \"${item.title}\" to Day $safeDay.", it.isOnline)
+                        )
+                    }
+                    onSuccess()
+                }
+                .onFailure { err ->
+                    val msg = err.message ?: "Could not move itinerary stop."
+                    _uiState.update { it.copy(isBusy = false, errorMessage = msg) }
+                    onError(msg)
+                }
+        }
+    }
+
     // --- Group Announcements ---
 
     fun createAnnouncement(
@@ -1328,6 +1622,51 @@ class GroupDetailViewModel(
                 }
                 .onFailure { err ->
                     val msg = err.message ?: "Failed to create task."
+                    _uiState.update { it.copy(isBusy = false, errorMessage = msg) }
+                    onError(msg)
+                }
+        }
+    }
+
+    fun updateTask(
+        taskId: String,
+        title: String,
+        description: String,
+        assignedToUid: String,
+        assignedToName: String,
+        dueDate: String,
+        priority: TaskPriority,
+        status: TaskStatus,
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        val groupId = _uiState.value.groupId
+        if (!_uiState.value.currentUserRole.canManageTasks()) {
+            val msg = "Only Admin or Co-admin can edit tasks."
+            _uiState.update { it.copy(errorMessage = msg) }
+            onError(msg)
+            return
+        }
+        if (title.isBlank() || assignedToUid.isBlank()) {
+            val msg = "Provide a task title and assign a group member."
+            _uiState.update { it.copy(errorMessage = msg) }
+            onError(msg)
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.updateTask(groupId, taskId, title, description, assignedToUid, assignedToName, dueDate, priority, status)
+                .onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            successMessage = FirestoreWriteHelper.successMessage("Task updated.", it.isOnline)
+                        )
+                    }
+                    onSuccess()
+                }
+                .onFailure { err ->
+                    val msg = err.message ?: "Failed to update task."
                     _uiState.update { it.copy(isBusy = false, errorMessage = msg) }
                     onError(msg)
                 }
@@ -1542,6 +1881,15 @@ class GroupDetailViewModel(
     fun startChatPolling() = Unit
     fun stopChatPolling() = Unit
 
+    fun loadMoreChatMessages() {
+        val current = _uiState.value
+        if (current.isLoadingMoreChat || !current.hasMoreChatMessages) return
+        val nextLimit = (chatLimitFlow.value + 50L).coerceAtMost(1000L)
+        if (nextLimit <= chatLimitFlow.value) return
+        _uiState.update { it.copy(isLoadingMoreChat = true) }
+        chatLimitFlow.value = nextLimit
+    }
+
     fun sendChatMessage(content: String) {
         val groupId = _uiState.value.groupId
         if (content.isBlank()) return
@@ -1623,6 +1971,7 @@ class GroupDetailViewModel(
     override fun onCleared() {
         super.onCleared()
         groupObservationJob?.cancel()
+        chatObservationJob?.cancel()
         commentsObservationJob?.cancel()
     }
 }

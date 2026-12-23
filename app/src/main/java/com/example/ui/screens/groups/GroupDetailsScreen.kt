@@ -1,5 +1,6 @@
 package com.example.ui.screens.groups
 
+import android.content.Intent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,9 +25,11 @@ import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.Campaign
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.DirectionsBus
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Emergency
+import androidx.compose.material.icons.automirrored.outlined.ExitToApp
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.FactCheck
 import androidx.compose.material.icons.outlined.Groups
@@ -37,6 +40,8 @@ import androidx.compose.material.icons.outlined.PersonRemove
 import androidx.compose.material.icons.outlined.ReceiptLong
 import androidx.compose.material.icons.outlined.Replay
 import androidx.compose.material.icons.outlined.Security
+import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.SwapHoriz
 import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
@@ -65,11 +70,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import com.example.data.models.ActivityLog
 import com.example.data.models.AnnouncementPriority
 import com.example.data.models.BudgetAlertLevel
@@ -84,6 +91,7 @@ import com.example.data.models.ItineraryItemType
 import com.example.data.models.Poll
 import com.example.data.models.PollResultsVisibility
 import com.example.data.models.ReceiptAttachmentDraft
+import com.example.data.models.SplitType
 import com.example.data.models.StartMovementRequest
 import com.example.data.models.TaskPriority
 import com.example.data.models.TaskStatus
@@ -100,6 +108,7 @@ import com.example.ui.components.SectionHeader
 import com.example.ui.components.SkeletonCardList
 import com.example.ui.components.StatusPill
 import com.example.ui.components.TravelCard
+import com.example.ui.components.TravelTextField
 import com.example.ui.components.UserAvatar
 import com.example.ui.screens.analytics.AnalyticsSection
 import com.example.ui.screens.announcements.AnnouncementsSection
@@ -143,7 +152,7 @@ enum class GroupSectionTab(val label: String, val usesLazyLayout: Boolean = fals
     MEMBERS("Members"),
     ANALYTICS("Analytics"),
     MOVEMENT("Movement"),
-    CHAT("Chat"),
+    CHAT("Chat", usesLazyLayout = true),
     VOTING("Voting"),
     TIMELINE("Timeline")
 }
@@ -156,8 +165,13 @@ data class GroupDetailActions(
     val onUpdateMemberRole: (String, GroupRole) -> Unit,
     val onResetInviteCode: () -> Unit = {},
     val onRemoveMember: (String) -> Unit,
+    val onLeaveGroup: (() -> Unit, (String) -> Unit) -> Unit = { _, _ -> },
+    val onTransferOwnership: (String, () -> Unit, (String) -> Unit) -> Unit = { _, _, _ -> },
+    val onDeleteGroup: (String, () -> Unit, (String) -> Unit) -> Unit = { _, _, _ -> },
     val onToggleAutoApprove: (Boolean) -> Unit,
-    val onAddExpense: (String, Double, ExpenseCategory, String, List<String>, ReceiptAttachmentDraft?, () -> Unit, (String) -> Unit) -> Unit,
+    val onAddExpense: (String, Double, ExpenseCategory, String, List<String>, SplitType, Map<String, Double>, ReceiptAttachmentDraft?, () -> Unit, (String) -> Unit) -> Unit,
+    val onUpdateExpense: (String, String, Double, ExpenseCategory, String, List<String>, SplitType, Map<String, Double>, () -> Unit, (String) -> Unit) -> Unit = { _, _, _, _, _, _, _, _, _, _ -> },
+    val onDeleteExpense: (Expense, () -> Unit, (String) -> Unit) -> Unit = { _, _, _ -> },
     val onApproveExpense: (String) -> Unit,
     val onRejectExpense: (String, String, () -> Unit, (String) -> Unit) -> Unit,
     val onOpenReceipt: (Expense) -> Unit,
@@ -180,11 +194,14 @@ data class GroupDetailActions(
     val onUpdateItineraryItem: (String, UpdateItineraryItemRequest, () -> Unit, (String) -> Unit) -> Unit,
     val onUpdateItineraryStatus: (ItineraryItem, ItineraryItemStatus) -> Unit,
     val onReorderItineraryItem: (Int, Int, Int) -> Unit,
+    val onDeleteItineraryItem: (String) -> Unit = {},
+    val onMoveItineraryItemToDay: (ItineraryItem, Int, () -> Unit, (String) -> Unit) -> Unit = { _, _, _, _ -> },
     val onCreateAnnouncement: (String, String, AnnouncementPriority, Boolean, () -> Unit, (String) -> Unit) -> Unit,
     val onUpdateAnnouncement: (String, String, String, AnnouncementPriority, Boolean, () -> Unit, (String) -> Unit) -> Unit,
     val onDeleteAnnouncement: (String) -> Unit,
     val onMarkAnnouncementRead: (String) -> Unit,
     val onCreateTask: (String, String, String, String, String, TaskPriority, () -> Unit, (String) -> Unit) -> Unit,
+    val onUpdateTask: (String, String, String, String, String, String, TaskPriority, TaskStatus, () -> Unit, (String) -> Unit) -> Unit = { _, _, _, _, _, _, _, _, _, _ -> },
     val onUpdateTaskStatus: (String, TaskStatus) -> Unit,
     val onDeleteTask: (String) -> Unit,
     val onAddEmergencyContact: (String, String, String, String, Boolean, () -> Unit, (String) -> Unit) -> Unit,
@@ -194,6 +211,7 @@ data class GroupDetailActions(
     val onEndMovement: (String, Boolean) -> Unit,
     val onStartChatPolling: () -> Unit,
     val onStopChatPolling: () -> Unit,
+    val onLoadMoreChatMessages: () -> Unit = {},
     val onSendChatMessage: (String) -> Unit,
     val onCreatePoll: (String, List<String>, Boolean, Long, PollResultsVisibility, () -> Unit, (String) -> Unit) -> Unit,
     val onCastVote: (Poll, String) -> Unit,
@@ -316,6 +334,7 @@ fun GroupDetailsScreen(
                         uiState = uiState,
                         currentUserId = currentUserId,
                         onCreateTask = actions.onCreateTask,
+                        onUpdateTask = actions.onUpdateTask,
                         onUpdateTaskStatus = actions.onUpdateTaskStatus,
                         onDeleteTask = actions.onDeleteTask
                     )
@@ -324,6 +343,17 @@ fun GroupDetailsScreen(
                         onAddContact = actions.onAddEmergencyContact,
                         onUpdateContact = actions.onUpdateEmergencyContact,
                         onDeleteContact = actions.onDeleteEmergencyContact
+                    )
+                    GroupSectionTab.CHAT -> ChatSection(
+                        messages = uiState.chatMessages,
+                        currentUserId = currentUserId,
+                        isBusy = uiState.isBusy,
+                        hasMoreMessages = uiState.hasMoreChatMessages,
+                        isLoadingMore = uiState.isLoadingMoreChat,
+                        onLoadMore = actions.onLoadMoreChatMessages,
+                        onStartPolling = actions.onStartChatPolling,
+                        onStopPolling = actions.onStopChatPolling,
+                        onSendMessage = actions.onSendChatMessage
                     )
                     else -> Unit
                 }
@@ -341,7 +371,8 @@ fun GroupDetailsScreen(
                             onJumpToTab = { tab -> selectedTabIndex = tab.ordinal },
                             onSetTripCompleted = actions.onSetTripCompleted,
                             onResetInviteCode = actions.onResetInviteCode,
-                            onEditTripClick = actions.onEditTripClick
+                            onEditTripClick = actions.onEditTripClick,
+                            onDeleteGroup = actions.onDeleteGroup
                         )
                         GroupSectionTab.MEMBERS -> GroupMembersSection(
                             members = uiState.members,
@@ -351,7 +382,9 @@ fun GroupDetailsScreen(
                             currentUserRole = uiState.currentUserRole,
                             isBusy = uiState.isBusy,
                             onUpdateMemberRole = actions.onUpdateMemberRole,
-                            onRemoveMember = actions.onRemoveMember
+                            onRemoveMember = actions.onRemoveMember,
+                            onLeaveGroup = actions.onLeaveGroup,
+                            onTransferOwnership = actions.onTransferOwnership
                         )
                         GroupSectionTab.ITINERARY -> GroupItinerarySection(
                             days = uiState.itineraryDays,
@@ -377,6 +410,8 @@ fun GroupDetailsScreen(
                             onUpdateItem = actions.onUpdateItineraryItem,
                             onUpdateStatus = actions.onUpdateItineraryStatus,
                             onReorderItem = actions.onReorderItineraryItem,
+                            onDeleteItem = actions.onDeleteItineraryItem,
+                            onMoveItemToDay = actions.onMoveItineraryItemToDay,
                             onImportFromPdf = actions.onImportFromPdf
                         )
                         GroupSectionTab.EXPENSES -> GroupExpensesSection(
@@ -394,6 +429,8 @@ fun GroupDetailsScreen(
                             activeCommentsExpense = uiState.activeCommentsExpense,
                             activeExpenseComments = uiState.activeExpenseComments,
                             onAddExpense = actions.onAddExpense,
+                            onUpdateExpense = actions.onUpdateExpense,
+                            onDeleteExpense = actions.onDeleteExpense,
                             onApproveExpense = actions.onApproveExpense,
                             onRejectExpense = actions.onRejectExpense,
                             onToggleAutoApprove = actions.onToggleAutoApprove,
@@ -436,14 +473,6 @@ fun GroupDetailsScreen(
                             onEndMovement = actions.onEndMovement,
                             onOpenItinerary = { selectedTabIndex = GroupSectionTab.ITINERARY.ordinal }
                         )
-                        GroupSectionTab.CHAT -> ChatSection(
-                            messages = uiState.chatMessages,
-                            currentUserId = currentUserId,
-                            isBusy = uiState.isBusy,
-                            onStartPolling = actions.onStartChatPolling,
-                            onStopPolling = actions.onStopChatPolling,
-                            onSendMessage = actions.onSendChatMessage
-                        )
                         GroupSectionTab.VOTING -> VotingSection(
                             polls = uiState.polls,
                             currentUserId = currentUserId,
@@ -470,9 +499,11 @@ private fun GroupOverviewSection(
     onJumpToTab: (GroupSectionTab) -> Unit,
     onSetTripCompleted: (Boolean) -> Unit,
     onResetInviteCode: () -> Unit,
-    onEditTripClick: () -> Unit
+    onEditTripClick: () -> Unit,
+    onDeleteGroup: (String, () -> Unit, (String) -> Unit) -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
     val group = uiState.group
     val currentUserRole = uiState.currentUserRole
     val memberCount = uiState.members.size.coerceAtLeast(group?.memberCount ?: 0)
@@ -486,6 +517,9 @@ private fun GroupOverviewSection(
         .filter { it.parsedStatus == ItineraryItemStatus.PLANNED }
         .take(3)
     var confirmCompleteToggle by remember { mutableStateOf(false) }
+    var showDeleteGroupDialog by rememberSaveable { mutableStateOf(false) }
+    var deleteConfirmText by rememberSaveable { mutableStateOf("") }
+    var deleteError by rememberSaveable { mutableStateOf<String?>(null) }
 
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
         // Trip Identity + Invite Code + Completion Status
@@ -568,12 +602,38 @@ private fun GroupOverviewSection(
                                 )
                             )
                         }
-                        IconButton(onClick = { clipboard.setText(AnnotatedString(group.inviteCode)) }) {
-                            Icon(
-                                imageVector = Icons.Outlined.ContentCopy,
-                                contentDescription = "Copy invite code",
-                                tint = PrimaryIndigo
-                            )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = {
+                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(
+                                            Intent.EXTRA_TEXT,
+                                            "Join my trip \"${group.name}\" using invite code: ${group.inviteCode}"
+                                        )
+                                    }
+                                    runCatching {
+                                        context.startActivity(Intent.createChooser(shareIntent, "Share invite code"))
+                                    }
+                                },
+                                modifier = Modifier.testTag("share_invite_code_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Share,
+                                    contentDescription = "Share invite code",
+                                    tint = PrimaryIndigo
+                                )
+                            }
+                            IconButton(
+                                onClick = { clipboard.setText(AnnotatedString(group.inviteCode)) },
+                                modifier = Modifier.testTag("copy_invite_code_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.ContentCopy,
+                                    contentDescription = "Copy invite code",
+                                    tint = PrimaryIndigo
+                                )
+                            }
                         }
                     }
                 }
@@ -608,6 +668,20 @@ private fun GroupOverviewSection(
                     onClick = { confirmCompleteToggle = true },
                     modifier = Modifier.fillMaxWidth(),
                     testTag = "toggle_trip_completed_button"
+                )
+                Spacer(Modifier.height(8.dp))
+                SecondaryButton(
+                    text = "Delete Group",
+                    icon = Icons.Outlined.DeleteOutline,
+                    tint = DangerRed,
+                    enabled = !uiState.isBusy,
+                    onClick = {
+                        deleteConfirmText = ""
+                        deleteError = null
+                        showDeleteGroupDialog = true
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    testTag = "delete_group_button"
                 )
             }
         }
@@ -887,6 +961,59 @@ private fun GroupOverviewSection(
             }
         )
     }
+
+    if (showDeleteGroupDialog && group != null) {
+        val exactMatch = deleteConfirmText.trim() == group.name.trim()
+        AlertDialog(
+            onDismissRequest = { if (!uiState.isBusy) showDeleteGroupDialog = false },
+            properties = DialogProperties(
+                dismissOnBackPress = !uiState.isBusy,
+                dismissOnClickOutside = !uiState.isBusy
+            ),
+            containerColor = CardBackground,
+            title = { Text("Delete Group Permanently?", color = DangerRed, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (deleteError != null) {
+                        ErrorBanner(message = deleteError!!, onDismiss = { deleteError = null })
+                    }
+                    Text(
+                        text = "This permanently deletes \"${group.name}\" and all expenses, receipts, comments, itinerary stops, settlements, chat messages, polls, tasks, announcements, and member records. This cannot be undone.",
+                        color = SecondaryText,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    TravelTextField(
+                        value = deleteConfirmText,
+                        onValueChange = { deleteConfirmText = it; deleteError = null },
+                        label = "Type \"${group.name}\" to confirm",
+                        placeholder = group.name,
+                        testTag = "delete_group_confirm_input"
+                    )
+                }
+            },
+            confirmButton = {
+                PrimaryButton(
+                    text = "Delete Group",
+                    isLoading = uiState.isBusy,
+                    enabled = !uiState.isBusy && exactMatch,
+                    onClick = {
+                        deleteError = null
+                        onDeleteGroup(
+                            deleteConfirmText,
+                            { showDeleteGroupDialog = false },
+                            { err -> deleteError = err }
+                        )
+                    },
+                    testTag = "confirm_delete_group_button"
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteGroupDialog = false }, enabled = !uiState.isBusy) {
+                    Text("Cancel", color = SecondaryText)
+                }
+            }
+        )
+    }
 }
 
 @Composable
@@ -916,10 +1043,16 @@ private fun GroupMembersSection(
     currentUserRole: GroupRole,
     isBusy: Boolean,
     onUpdateMemberRole: (String, GroupRole) -> Unit,
-    onRemoveMember: (String) -> Unit
+    onRemoveMember: (String) -> Unit,
+    onLeaveGroup: (() -> Unit, (String) -> Unit) -> Unit,
+    onTransferOwnership: (String, () -> Unit, (String) -> Unit) -> Unit
 ) {
     val isAdmin = currentUserRole.canManageRoles()
     var memberPendingRemoval by remember { mutableStateOf<GroupMember?>(null) }
+    var memberPendingTransfer by remember { mutableStateOf<GroupMember?>(null) }
+    var transferError by rememberSaveable { mutableStateOf<String?>(null) }
+    var showLeaveDialog by rememberSaveable { mutableStateOf(false) }
+    var leaveError by rememberSaveable { mutableStateOf<String?>(null) }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         SectionHeader(title = "Group Members (${members.size})")
@@ -984,9 +1117,31 @@ private fun GroupMembersSection(
                                 )
                             }
                         }
+                        Spacer(Modifier.height(6.dp))
+                        SecondaryButton(
+                            text = "Transfer Ownership",
+                            icon = Icons.Outlined.SwapHoriz,
+                            enabled = !isBusy,
+                            onClick = { transferError = null; memberPendingTransfer = member },
+                            modifier = Modifier.fillMaxWidth(),
+                            testTag = "transfer_ownership_${member.userId}"
+                        )
                     }
                 }
             }
+        }
+
+        if (!isAdmin && currentUserId.isNotBlank()) {
+            Spacer(Modifier.height(4.dp))
+            SecondaryButton(
+                text = "Leave Group",
+                icon = Icons.AutoMirrored.Outlined.ExitToApp,
+                tint = DangerRed,
+                enabled = !isBusy,
+                onClick = { leaveError = null; showLeaveDialog = true },
+                modifier = Modifier.fillMaxWidth(),
+                testTag = "leave_group_button"
+            )
         }
     }
 
@@ -1037,6 +1192,103 @@ private fun GroupMembersSection(
             },
             dismissButton = {
                 TextButton(onClick = { memberPendingRemoval = null }) {
+                    Text("Cancel", color = SecondaryText)
+                }
+            }
+        )
+    }
+
+    memberPendingTransfer?.let { target ->
+        AlertDialog(
+            onDismissRequest = { if (!isBusy) memberPendingTransfer = null },
+            properties = DialogProperties(
+                dismissOnBackPress = !isBusy,
+                dismissOnClickOutside = !isBusy
+            ),
+            containerColor = CardBackground,
+            title = { Text("Transfer Ownership?", color = MainText, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (transferError != null) {
+                        ErrorBanner(message = transferError!!, onDismiss = { transferError = null })
+                    }
+                    Text(
+                        text = "Make ${target.name} the new Admin of this group? You will become a Co-admin and the invite code will be rotated.",
+                        color = SecondaryText
+                    )
+                }
+            },
+            confirmButton = {
+                PrimaryButton(
+                    text = "Transfer",
+                    isLoading = isBusy,
+                    enabled = !isBusy,
+                    onClick = {
+                        transferError = null
+                        onTransferOwnership(
+                            target.userId,
+                            { memberPendingTransfer = null },
+                            { err -> transferError = err }
+                        )
+                    },
+                    testTag = "confirm_transfer_ownership_button"
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { memberPendingTransfer = null }, enabled = !isBusy) {
+                    Text("Cancel", color = SecondaryText)
+                }
+            }
+        )
+    }
+
+    if (showLeaveDialog) {
+        val myBalance = balances.firstOrNull { it.userId == currentUserId }?.netBalance ?: 0.0
+        val canLeave = kotlin.math.abs(myBalance) <= 0.01
+        AlertDialog(
+            onDismissRequest = { if (!isBusy) showLeaveDialog = false },
+            properties = DialogProperties(
+                dismissOnBackPress = !isBusy,
+                dismissOnClickOutside = !isBusy
+            ),
+            containerColor = CardBackground,
+            title = { Text("Leave Group?", color = MainText, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (leaveError != null) {
+                        ErrorBanner(message = leaveError!!, onDismiss = { leaveError = null })
+                    }
+                    if (canLeave) {
+                        Text(
+                            text = "Your balance is settled (₹0.00). Leave this travel group?",
+                            color = SecondaryText
+                        )
+                    } else {
+                        Text(
+                            text = "Your balance must be ₹0.00 before leaving. Current balance: ${Formatters.formatCurrency(myBalance, currency)}. Please settle up first.",
+                            color = DangerRed,
+                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold)
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                PrimaryButton(
+                    text = "Leave Group",
+                    isLoading = isBusy,
+                    enabled = !isBusy && canLeave,
+                    onClick = {
+                        leaveError = null
+                        onLeaveGroup(
+                            { showLeaveDialog = false },
+                            { err -> leaveError = err }
+                        )
+                    },
+                    testTag = "confirm_leave_group_button"
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { showLeaveDialog = false }, enabled = !isBusy) {
                     Text("Cancel", color = SecondaryText)
                 }
             }

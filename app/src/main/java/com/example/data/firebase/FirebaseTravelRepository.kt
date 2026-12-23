@@ -23,6 +23,7 @@ import com.example.data.models.Poll
 import com.example.data.models.PollResultsVisibility
 import com.example.data.models.ReceiptAttachmentDraft
 import com.example.data.models.Settlement
+import com.example.data.models.SplitType
 import com.example.data.models.StartMovementRequest
 import com.example.data.models.SyncStatusMetadata
 import com.example.data.models.TaskPriority
@@ -42,9 +43,11 @@ import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.MetadataChanges
+import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.SnapshotMetadata
 import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.snapshots
+import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -789,6 +792,228 @@ class FirebaseTravelRepository(
         }
     }
 
+    override suspend fun leaveGroup(groupId: String): Result<Unit> {
+        FirestoreWriteHelper.requireOnline()?.let { return Result.failure(it.exceptionOrNull()!!) }
+        val path = "groups/$groupId"
+        return try {
+            val uid = requireUid()
+            val profile = fetchCurrentUserProfileOrFallback(uid)
+            val groupRef = db.collection("groups").document(groupId)
+            val groupSnap = getDocumentServerFirst(groupRef)
+            if (!groupSnap.exists()) {
+                return Result.failure(IllegalStateException("Trip not found."))
+            }
+            val groupName = groupSnap.getString("name").orEmpty()
+            val adminUid = groupSnap.getString("adminUid").orEmpty()
+            if (adminUid == uid) {
+                return Result.failure(
+                    IllegalStateException("Admins cannot leave the group. Transfer ownership first or delete the group.")
+                )
+            }
+            val membersSnap = groupRef.collection("members").get(Source.SERVER).await()
+            val members = membersSnap.documents.map { FirestoreDocumentMappers.toGroupMember(it) }
+            val expensesSnap = groupRef.collection("expenses").get(Source.SERVER).await()
+            val expenses = expensesSnap.documents.map { FirestoreDocumentMappers.toExpense(it) }
+            val settlementsSnap = groupRef.collection("settlements").get(Source.SERVER).await()
+            val settlements = settlementsSnap.documents.map { FirestoreDocumentMappers.toSettlement(it) }
+            val myBalance = TravelFinanceCalculator.computeBalances(members, expenses, settlements)
+                .firstOrNull { it.userId == uid }?.netBalance ?: 0.0
+            if (abs(TravelFinanceCalculator.toPaise(myBalance)) > 1L) {
+                return Result.failure(
+                    IllegalStateException(
+                        "Your balance must be ₹0.00 before leaving (currently ${Formatters.formatCurrency(myBalance)})."
+                    )
+                )
+            }
+
+            val batch = db.batch()
+            batch.delete(groupRef.collection("members").document(uid))
+            batch.update(
+                groupRef,
+                mapOf(
+                    "memberUids" to FieldValue.arrayRemove(uid),
+                    "coAdminUids" to FieldValue.arrayRemove(uid),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            batch.commit().await()
+            logActivity(groupId, groupName, "group", profile.name, "${profile.name} left the group")
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(Exception(handleFirestoreError(e, OperationType.DELETE, path), e))
+        }
+    }
+
+    override suspend fun transferOwnership(groupId: String, newAdminUid: String): Result<Unit> {
+        FirestoreWriteHelper.requireOnline()?.let { return Result.failure(it.exceptionOrNull()!!) }
+        val path = "groups/$groupId"
+        return try {
+            val uid = requireUid()
+            if (newAdminUid.isBlank() || newAdminUid == uid) {
+                return Result.failure(IllegalArgumentException("Select another member to transfer ownership to."))
+            }
+            val profile = fetchCurrentUserProfileOrFallback(uid)
+            val groupRef = db.collection("groups").document(groupId)
+            val groupSnap = getDocumentServerFirst(groupRef)
+            if (!groupSnap.exists()) {
+                return Result.failure(IllegalStateException("Trip not found."))
+            }
+            val adminUid = groupSnap.getString("adminUid").orEmpty()
+            if (adminUid != uid) {
+                return Result.failure(IllegalStateException("Only the group Admin can transfer ownership."))
+            }
+            @Suppress("UNCHECKED_CAST")
+            val memberUids = (groupSnap.get("memberUids") as? List<*>).orEmpty().mapNotNull { it as? String }
+            if (newAdminUid !in memberUids) {
+                return Result.failure(IllegalArgumentException("The selected user is not a member of this group."))
+            }
+            @Suppress("UNCHECKED_CAST")
+            val currentCoAdmins = (groupSnap.get("coAdminUids") as? List<*>).orEmpty().mapNotNull { it as? String }
+            val updatedCoAdmins = (currentCoAdmins.filterNot { it == newAdminUid } + uid).distinct()
+            val oldCode = groupSnap.getString("inviteCode").orEmpty()
+            val groupName = groupSnap.getString("name").orEmpty()
+            val newCode = generateUniqueInviteCode(excludeCode = oldCode)
+
+            val newAdminDoc = groupRef.collection("members").document(newAdminUid).get(Source.SERVER).await()
+            val newAdminName = newAdminDoc.getString("name").orEmpty().ifBlank { "Member" }
+
+            val batch = db.batch()
+            batch.update(
+                groupRef,
+                mapOf(
+                    "adminUid" to newAdminUid,
+                    "coAdminUids" to updatedCoAdmins,
+                    "inviteCode" to newCode,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            batch.update(
+                groupRef.collection("members").document(newAdminUid),
+                mapOf(
+                    "role" to GroupRole.ADMIN.apiValue,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            batch.update(
+                groupRef.collection("members").document(uid),
+                mapOf(
+                    "role" to GroupRole.CO_ADMIN.apiValue,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            if (oldCode.isNotBlank()) {
+                batch.delete(db.collection("inviteCodes").document(oldCode))
+            }
+            batch.set(
+                db.collection("inviteCodes").document(newCode),
+                mapOf(
+                    "groupId" to groupId,
+                    "adminUid" to newAdminUid,
+                    "createdAt" to FieldValue.serverTimestamp()
+                )
+            )
+            batch.commit().await()
+            logActivity(groupId, groupName, "group", profile.name, "Transferred group ownership to $newAdminName")
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(Exception(handleFirestoreError(e, OperationType.UPDATE, path), e))
+        }
+    }
+
+    override suspend fun deleteGroup(groupId: String, confirmName: String): Result<Unit> {
+        FirestoreWriteHelper.requireOnline()?.let { return Result.failure(it.exceptionOrNull()!!) }
+        val path = "groups/$groupId"
+        return try {
+            val uid = requireUid()
+            val groupRef = db.collection("groups").document(groupId)
+            val groupSnap = getDocumentServerFirst(groupRef)
+            if (!groupSnap.exists()) {
+                return Result.failure(IllegalStateException("Trip not found."))
+            }
+            val adminUid = groupSnap.getString("adminUid").orEmpty()
+            if (adminUid != uid) {
+                return Result.failure(IllegalStateException("Only the group Admin can delete this group."))
+            }
+            val groupName = groupSnap.getString("name").orEmpty()
+            if (confirmName.trim() != groupName.trim()) {
+                return Result.failure(IllegalArgumentException("Please type the exact group name to confirm deletion."))
+            }
+            val inviteCode = groupSnap.getString("inviteCode").orEmpty()
+
+            // Step 1: Mark group as 'deleting' so rules allow cascading removal of immutable subcollections
+            groupRef.update(
+                mapOf(
+                    "status" to "deleting",
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+
+            val toDelete = mutableListOf<DocumentReference>()
+
+            // Step 2: Gather nested subcollections (expense comments & poll votes)
+            val expenseDocs = groupRef.collection("expenses").get(Source.SERVER).await().documents
+            expenseDocs.forEach { expDoc ->
+                val commentDocs = expDoc.reference.collection("comments").get(Source.SERVER).await().documents
+                commentDocs.forEach { toDelete.add(it.reference) }
+            }
+            val pollDocs = groupRef.collection("polls").get(Source.SERVER).await().documents
+            pollDocs.forEach { pollDoc ->
+                val voteDocs = pollDoc.reference.collection("votes").get(Source.SERVER).await().documents
+                voteDocs.forEach { toDelete.add(it.reference) }
+            }
+
+            // Step 3: Gather direct subcollection docs
+            expenseDocs.forEach { toDelete.add(it.reference) }
+            pollDocs.forEach { toDelete.add(it.reference) }
+            val subcollections = listOf(
+                "receipts",
+                "settlements",
+                "itinerary",
+                "movements",
+                "messages",
+                "activities",
+                "budgets",
+                "announcements",
+                "tasks",
+                "emergencyContacts"
+            )
+            subcollections.forEach { colName ->
+                val docs = groupRef.collection(colName).get(Source.SERVER).await().documents
+                docs.forEach { toDelete.add(it.reference) }
+            }
+
+            // Step 4: Gather non-admin member docs (keep admin doc until final batch so admin checks stay valid)
+            val memberDocs = groupRef.collection("members").get(Source.SERVER).await().documents
+            memberDocs.filter { it.id != adminUid }.forEach { toDelete.add(it.reference) }
+
+            // Commit in safe chunks of <= 400 deletes
+            toDelete.chunked(400).forEach { chunk ->
+                val batch = db.batch()
+                chunk.forEach { batch.delete(it) }
+                batch.commit().await()
+            }
+
+            // Step 5: Final atomic cleanup of invite code, admin member doc, and group doc
+            val finalBatch = db.batch()
+            if (inviteCode.isNotBlank()) {
+                finalBatch.delete(db.collection("inviteCodes").document(inviteCode))
+            }
+            finalBatch.delete(groupRef.collection("members").document(adminUid))
+            finalBatch.delete(groupRef)
+            finalBatch.commit().await()
+
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(Exception(handleFirestoreError(e, OperationType.DELETE, path), e))
+        }
+    }
+
     override suspend fun setAutoApproveExpenses(groupId: String, enabled: Boolean): Result<Unit> {
         val path = "groups/$groupId"
         return try {
@@ -884,14 +1109,17 @@ class FirebaseTravelRepository(
             }
     }
 
-    override fun observeGroupChatMessages(groupId: String): Flow<List<ChatMessage>> {
+    override fun observeGroupChatMessages(groupId: String, limit: Long): Flow<List<ChatMessage>> {
+        val safeLimit = limit.coerceIn(1L, 1000L)
         return db.collection("groups").document(groupId)
             .collection("messages")
+            .orderBy("createdAt", Query.Direction.DESCENDING)
+            .limit(safeLimit)
             .snapshots()
             .map { snap ->
                 snap.documents
                     .map { FirestoreDocumentMappers.toChatMessage(it) }
-                    .sortedBy { it.createdAt.orEmpty() }
+                    .sortedByDescending { it.createdAt.orEmpty() }
             }
     }
 
@@ -993,13 +1221,29 @@ class FirebaseTravelRepository(
                 ?: profile.name.take(80)
 
             val splitIds = request.splitBetween.distinct().ifEmpty { listOf(request.paidById) }.take(50)
-            val cleanAmount = TravelFinanceCalculator.fromPaise(TravelFinanceCalculator.toPaise(request.amount))
+            val amountPaise = TravelFinanceCalculator.toPaise(request.amount)
+            val cleanAmount = TravelFinanceCalculator.fromPaise(amountPaise)
             if (cleanAmount <= 0.0 || cleanAmount > 100_000_000.0) {
                 return Result.failure(IllegalArgumentException("Expense amount must be between ₹0.01 and ₹10,00,00,000."))
             }
-            val perPerson = TravelFinanceCalculator.fromPaise(
-                TravelFinanceCalculator.toPaise(cleanAmount) / splitIds.size
-            )
+            val splitType = request.splitType
+            val splitPaiseMap = TravelFinanceCalculator.computeSplitPaise(
+                amountPaise = amountPaise,
+                participants = splitIds,
+                splitType = splitType,
+                inputs = request.splitInputs
+            ).getOrElse { return Result.failure(it) }
+            val splitSharesRupees = splitPaiseMap.mapValues { TravelFinanceCalculator.fromPaise(it.value) }
+            val cleanSplitInputs = if (splitType == SplitType.EQUAL) {
+                emptyMap()
+            } else {
+                request.splitInputs.filterKeys { it in splitIds }
+            }
+            val perPerson = if (splitType == SplitType.EQUAL) {
+                TravelFinanceCalculator.fromPaise(amountPaise / splitIds.size)
+            } else {
+                0.0
+            }
             val status = if (autoApprove) "approved" else "pending"
             val currencyCode = request.currency.ifBlank { Formatters.DEFAULT_CURRENCY_CODE }.take(8)
             val safeDescription = request.description.trim().take(200)
@@ -1021,6 +1265,9 @@ class FirebaseTravelRepository(
                 "paidById" to request.paidById,
                 "paidByName" to paidByName,
                 "splitBetween" to splitIds,
+                "splitType" to splitType.apiValue,
+                "splitShares" to splitSharesRupees,
+                "splitInputs" to cleanSplitInputs,
                 "perPersonShare" to perPerson,
                 "status" to status,
                 "createdByUid" to uid,
@@ -1073,6 +1320,9 @@ class FirebaseTravelRepository(
                     paidByName = paidByName,
                     splitBetween = splitIds,
                     perPersonShare = perPerson,
+                    splitType = splitType.apiValue,
+                    splitShares = splitSharesRupees,
+                    splitInputs = cleanSplitInputs,
                     status = status,
                     createdByUid = uid,
                     receiptId = receiptId,
@@ -1085,6 +1335,169 @@ class FirebaseTravelRepository(
             throw e
         } catch (e: Exception) {
             Result.failure(Exception(handleFirestoreError(e, OperationType.CREATE, path), e))
+        }
+    }
+
+    override suspend fun updateExpense(
+        groupId: String,
+        expenseId: String,
+        request: CreateExpenseRequest
+    ): Result<Expense> {
+        val path = "groups/$groupId/expenses/$expenseId"
+        return try {
+            val uid = requireUid()
+            val profile = fetchCurrentUserProfileOrFallback(uid)
+            val groupRef = db.collection("groups").document(groupId)
+            val groupName = groupRef.getOfflineSafe()?.getString("name").orEmpty().take(100)
+            val expenseRef = groupRef.collection("expenses").document(expenseId)
+            val existingSnap = getDocumentServerFirst(expenseRef)
+            if (!existingSnap.exists()) {
+                return Result.failure(IllegalStateException("Expense not found."))
+            }
+            val existing = FirestoreDocumentMappers.toExpense(existingSnap)
+            if (existing.createdByUid != uid) {
+                return Result.failure(IllegalStateException("Only the creator can edit this expense."))
+            }
+            if (existing.parsedStatus != com.example.data.models.ExpenseStatus.PENDING) {
+                return Result.failure(IllegalStateException("Only pending expenses can be edited."))
+            }
+
+            val membersSnap = getQueryOfflineSafe(groupRef.collection("members"))
+            val paidByName = membersSnap.documents
+                .firstOrNull { it.id == request.paidById }
+                ?.getString("name")
+                ?.takeIf { it.isNotBlank() }
+                ?.take(80)
+                ?: profile.name.take(80)
+
+            val splitIds = request.splitBetween.distinct().ifEmpty { listOf(request.paidById) }.take(50)
+            val amountPaise = TravelFinanceCalculator.toPaise(request.amount)
+            val cleanAmount = TravelFinanceCalculator.fromPaise(amountPaise)
+            if (cleanAmount <= 0.0 || cleanAmount > 100_000_000.0) {
+                return Result.failure(IllegalArgumentException("Expense amount must be between ₹0.01 and ₹10,00,00,000."))
+            }
+            val splitType = request.splitType
+            val splitPaiseMap = TravelFinanceCalculator.computeSplitPaise(
+                amountPaise = amountPaise,
+                participants = splitIds,
+                splitType = splitType,
+                inputs = request.splitInputs
+            ).getOrElse { return Result.failure(it) }
+            val splitSharesRupees = splitPaiseMap.mapValues { TravelFinanceCalculator.fromPaise(it.value) }
+            val cleanSplitInputs = if (splitType == SplitType.EQUAL) {
+                emptyMap()
+            } else {
+                request.splitInputs.filterKeys { it in splitIds }
+            }
+            val perPerson = if (splitType == SplitType.EQUAL) {
+                TravelFinanceCalculator.fromPaise(amountPaise / splitIds.size)
+            } else {
+                0.0
+            }
+            val safeDescription = request.description.trim().take(200)
+            val currencyCode = request.currency.ifBlank { existing.currency.ifBlank { Formatters.DEFAULT_CURRENCY_CODE } }.take(8)
+
+            expenseRef.update(
+                mapOf(
+                    "description" to safeDescription,
+                    "amount" to cleanAmount,
+                    "currency" to currencyCode,
+                    "category" to request.category,
+                    "paidById" to request.paidById,
+                    "paidByName" to paidByName,
+                    "splitBetween" to splitIds,
+                    "splitType" to splitType.apiValue,
+                    "splitShares" to splitSharesRupees,
+                    "splitInputs" to cleanSplitInputs,
+                    "perPersonShare" to perPerson,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).awaitWriteOrQueue(OperationType.UPDATE, path, notifyQueuedEvent = true)
+
+            logActivity(groupId, groupName, "expense", profile.name, "Updated pending expense \"$safeDescription\"")
+            Result.success(
+                existing.copy(
+                    description = safeDescription,
+                    amount = cleanAmount,
+                    currency = currencyCode,
+                    category = request.category,
+                    paidById = request.paidById,
+                    paidByName = paidByName,
+                    splitBetween = splitIds,
+                    splitType = splitType.apiValue,
+                    splitShares = splitSharesRupees,
+                    splitInputs = cleanSplitInputs,
+                    perPersonShare = perPerson
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(Exception(handleFirestoreError(e, OperationType.UPDATE, path), e))
+        }
+    }
+
+    override suspend fun deleteExpense(
+        groupId: String,
+        expenseId: String,
+        receiptId: String?
+    ): Result<Unit> {
+        FirestoreWriteHelper.requireOnline()?.let { return Result.failure(it.exceptionOrNull()!!) }
+        val path = "groups/$groupId/expenses/$expenseId"
+        return try {
+            val uid = requireUid()
+            val profile = fetchCurrentUserProfileOrFallback(uid)
+            val groupRef = db.collection("groups").document(groupId)
+            val groupSnap = getDocumentServerFirst(groupRef)
+            val groupName = groupSnap.getString("name").orEmpty()
+            val isAdmin = groupSnap.getString("adminUid") == uid
+
+            val expenseRef = groupRef.collection("expenses").document(expenseId)
+            val expenseSnap = getDocumentServerFirst(expenseRef)
+            if (!expenseSnap.exists()) {
+                return Result.failure(IllegalStateException("Expense not found."))
+            }
+            val expense = FirestoreDocumentMappers.toExpense(expenseSnap)
+            val canDelete = isAdmin ||
+                (expense.createdByUid == uid && expense.parsedStatus == com.example.data.models.ExpenseStatus.PENDING)
+            if (!canDelete) {
+                return Result.failure(
+                    IllegalStateException("Only the admin or the creator of a pending expense can delete it.")
+                )
+            }
+
+            // Delete comments & receipts before deleting parent expense (rules inspect parent expense doc)
+            val toDelete = mutableListOf<DocumentReference>()
+            val commentDocs = expenseRef.collection("comments").get(Source.SERVER).await().documents
+            commentDocs.forEach { toDelete.add(it.reference) }
+
+            val receiptIds = linkedSetOf<String>()
+            if (!receiptId.isNullOrBlank()) receiptIds.add(receiptId)
+            if (!expense.receiptId.isNullOrBlank()) receiptIds.add(expense.receiptId)
+            receiptIds.forEach { rId ->
+                toDelete.add(groupRef.collection("receipts").document(rId))
+            }
+            val matchingReceipts = groupRef.collection("receipts")
+                .whereEqualTo("expenseId", expenseId)
+                .get(Source.SERVER)
+                .await()
+                .documents
+            matchingReceipts.forEach { toDelete.add(it.reference) }
+
+            val distinctRefs = toDelete.distinctBy { it.path }
+            distinctRefs.chunked(400).forEach { chunk ->
+                val batch = db.batch()
+                chunk.forEach { batch.delete(it) }
+                batch.commit().await()
+            }
+            expenseRef.delete().await()
+
+            logActivity(groupId, groupName, "expense", profile.name, "Deleted expense \"${expense.description}\"")
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(Exception(handleFirestoreError(e, OperationType.DELETE, path), e))
         }
     }
 
@@ -1502,6 +1915,8 @@ class FirebaseTravelRepository(
             request.durationMinutes?.let { updates["durationMinutes"] = it.coerceIn(5, 1440) }
             request.status?.let { updates["status"] = it }
             request.type?.let { updates["type"] = it }
+            request.dayNumber?.let { updates["dayNumber"] = it.coerceIn(1, 60) }
+            request.order?.let { updates["order"] = it.coerceIn(0, 500) }
             if (request.clearCoordinates) {
                 updates["latitude"] = null
                 updates["longitude"] = null
@@ -1518,6 +1933,24 @@ class FirebaseTravelRepository(
             throw e
         } catch (e: Exception) {
             Result.failure(Exception(handleFirestoreError(e, OperationType.UPDATE, path), e))
+        }
+    }
+
+    override suspend fun deleteItineraryItem(groupId: String, itemId: String): Result<Unit> {
+        val path = "groups/$groupId/itinerary/$itemId"
+        return try {
+            val uid = requireUid()
+            val profile = fetchCurrentUserProfileOrFallback(uid)
+            val groupRef = db.collection("groups").document(groupId)
+            val groupName = groupRef.getOfflineSafe()?.getString("name").orEmpty()
+            groupRef.collection("itinerary").document(itemId).delete()
+                .awaitWriteOrQueue(OperationType.DELETE, path, notifyQueuedEvent = true)
+            logActivity(groupId, groupName, "itinerary", profile.name, "Deleted an itinerary stop")
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(Exception(handleFirestoreError(e, OperationType.DELETE, path), e))
         }
     }
 

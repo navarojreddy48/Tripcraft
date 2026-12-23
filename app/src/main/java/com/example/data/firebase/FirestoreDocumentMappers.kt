@@ -150,6 +150,17 @@ object FirestoreDocumentMappers {
         )
     }
 
+    private fun DocumentSnapshot.doubleMapField(key: String): Map<String, Double> {
+        val raw = get(key) as? Map<*, *> ?: return emptyMap()
+        val result = LinkedHashMap<String, Double>()
+        raw.forEach { (k, v) ->
+            val strKey = k as? String ?: return@forEach
+            val numVal = (v as? Number)?.toDouble() ?: return@forEach
+            if (numVal.isFinite() && numVal >= 0.0) result[strKey] = numVal
+        }
+        return result
+    }
+
     fun toExpense(doc: DocumentSnapshot): Expense {
         return Expense(
             id = doc.id,
@@ -163,6 +174,10 @@ object FirestoreDocumentMappers {
             paidById = doc.stringField("paidById"),
             paidByName = doc.stringField("paidByName", "Traveler"),
             splitBetween = doc.stringListField("splitBetween"),
+            splitType = doc.stringField("splitType", com.example.data.models.SplitType.EQUAL.apiValue)
+                .ifBlank { com.example.data.models.SplitType.EQUAL.apiValue },
+            splitShares = doc.doubleMapField("splitShares"),
+            splitInputs = doc.doubleMapField("splitInputs"),
             perPersonShare = doc.doubleField("perPersonShare", 0.0),
             status = doc.stringField("status", "pending"),
             rejectionReason = doc.getString("rejectionReason")?.takeIf { it.isNotBlank() },

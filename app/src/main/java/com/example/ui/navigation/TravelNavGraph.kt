@@ -325,8 +325,30 @@ fun TravelPlannerAuthenticatedApp(
                                 onUpdateMemberRole = groupDetailViewModel::updateMemberRole,
                                 onResetInviteCode = groupDetailViewModel::resetInviteCode,
                                 onRemoveMember = groupDetailViewModel::removeMember,
+                                onLeaveGroup = { onSuccess, onError ->
+                                    groupDetailViewModel.leaveGroup(
+                                        onSuccess = {
+                                            onSuccess()
+                                            navController.popBackStack()
+                                        },
+                                        onError = onError
+                                    )
+                                },
+                                onTransferOwnership = groupDetailViewModel::transferOwnership,
+                                onDeleteGroup = { confirmName, onSuccess, onError ->
+                                    groupDetailViewModel.deleteGroup(
+                                        confirmName = confirmName,
+                                        onSuccess = {
+                                            onSuccess()
+                                            navController.popBackStack()
+                                        },
+                                        onError = onError
+                                    )
+                                },
                                 onToggleAutoApprove = groupDetailViewModel::toggleAutoApproveExpenses,
                                 onAddExpense = groupDetailViewModel::addExpense,
+                                onUpdateExpense = groupDetailViewModel::updateExpense,
+                                onDeleteExpense = groupDetailViewModel::deleteExpense,
                                 onApproveExpense = groupDetailViewModel::approveExpense,
                                 onRejectExpense = groupDetailViewModel::rejectExpense,
                                 onOpenReceipt = groupDetailViewModel::openReceiptPreview,
@@ -349,11 +371,14 @@ fun TravelPlannerAuthenticatedApp(
                                 onUpdateItineraryItem = groupDetailViewModel::updateItineraryItem,
                                 onUpdateItineraryStatus = groupDetailViewModel::updateItineraryStatus,
                                 onReorderItineraryItem = groupDetailViewModel::moveItineraryItem,
+                                onDeleteItineraryItem = groupDetailViewModel::deleteItineraryItem,
+                                onMoveItineraryItemToDay = groupDetailViewModel::moveItineraryItemToDay,
                                 onCreateAnnouncement = groupDetailViewModel::createAnnouncement,
                                 onUpdateAnnouncement = groupDetailViewModel::updateAnnouncement,
                                 onDeleteAnnouncement = groupDetailViewModel::deleteAnnouncement,
                                 onMarkAnnouncementRead = groupDetailViewModel::markAnnouncementRead,
                                 onCreateTask = groupDetailViewModel::createTask,
+                                onUpdateTask = groupDetailViewModel::updateTask,
                                 onUpdateTaskStatus = groupDetailViewModel::updateTaskStatus,
                                 onDeleteTask = groupDetailViewModel::deleteTask,
                                 onAddEmergencyContact = groupDetailViewModel::addEmergencyContact,
@@ -365,6 +390,7 @@ fun TravelPlannerAuthenticatedApp(
                                 },
                                 onStartChatPolling = groupDetailViewModel::startChatPolling,
                                 onStopChatPolling = groupDetailViewModel::stopChatPolling,
+                                onLoadMoreChatMessages = groupDetailViewModel::loadMoreChatMessages,
                                 onSendChatMessage = groupDetailViewModel::sendChatMessage,
                                 onCreatePoll = groupDetailViewModel::createPoll,
                                 onCastVote = groupDetailViewModel::castVote,

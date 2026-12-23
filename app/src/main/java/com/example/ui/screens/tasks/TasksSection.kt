@@ -22,6 +22,7 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.AssignmentTurnedIn
 import androidx.compose.material.icons.outlined.CalendarToday
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.PersonOutline
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
@@ -42,6 +43,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
@@ -80,12 +82,14 @@ fun TasksSection(
     uiState: GroupDetailUiState,
     currentUserId: String,
     onCreateTask: (String, String, String, String, String, TaskPriority, () -> Unit, (String) -> Unit) -> Unit,
+    onUpdateTask: (String, String, String, String, String, String, TaskPriority, TaskStatus, () -> Unit, (String) -> Unit) -> Unit = { _, _, _, _, _, _, _, _, _, _ -> },
     onUpdateTaskStatus: (String, TaskStatus) -> Unit,
     onDeleteTask: (String) -> Unit
 ) {
     val canManage = uiState.currentUserRole.canManageTasks()
     var filter by remember { mutableStateOf(TaskFilter.ALL) }
     var showCreateDialog by rememberSaveable { mutableStateOf(false) }
+    var editingTaskId by rememberSaveable { mutableStateOf<String?>(null) }
     var deletingTaskId by rememberSaveable { mutableStateOf<String?>(null) }
 
     val filteredTasks = remember(uiState.tasks, filter, currentUserId) {
@@ -210,13 +214,29 @@ fun TasksSection(
                             StatusPill(label = "${task.parsedPriority.label} Priority", tone = priorityTone)
                         }
                         if (canManage) {
-                            IconButton(onClick = { deletingTaskId = task.id }) {
-                                Icon(
-                                    imageVector = Icons.Outlined.DeleteOutline,
-                                    contentDescription = "Delete task",
-                                    tint = DangerRed,
-                                    modifier = Modifier.size(20.dp)
-                                )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(
+                                    onClick = { editingTaskId = task.id },
+                                    modifier = Modifier.testTag("edit_task_${task.id}")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Edit,
+                                        contentDescription = "Edit task",
+                                        tint = PrimaryIndigo,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { deletingTaskId = task.id },
+                                    modifier = Modifier.testTag("delete_task_${task.id}")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.DeleteOutline,
+                                        contentDescription = "Delete task",
+                                        tint = DangerRed,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -289,12 +309,28 @@ fun TasksSection(
     }
 
     if (showCreateDialog) {
-        CreateTaskDialog(
+        TaskEditorDialog(
             members = uiState.members,
+            existingTask = null,
             isSubmitting = uiState.isBusy,
             onDismiss = { showCreateDialog = false },
-            onSave = { title, desc, uid, name, due, priority, onSuccess, onError ->
+            onSave = { title, desc, uid, name, due, priority, _, onSuccess, onError ->
                 onCreateTask(title, desc, uid, name, due, priority, onSuccess, onError)
+            }
+        )
+    }
+
+    val editingTask = remember(editingTaskId, uiState.tasks) {
+        editingTaskId?.let { id -> uiState.tasks.firstOrNull { it.id == id } }
+    }
+    editingTask?.let { target ->
+        TaskEditorDialog(
+            members = uiState.members,
+            existingTask = target,
+            isSubmitting = uiState.isBusy,
+            onDismiss = { editingTaskId = null },
+            onSave = { title, desc, uid, name, due, priority, status, onSuccess, onError ->
+                onUpdateTask(target.id, title, desc, uid, name, due, priority, status, onSuccess, onError)
             }
         )
     }
@@ -324,22 +360,26 @@ fun TasksSection(
 }
 
 @Composable
-private fun CreateTaskDialog(
+private fun TaskEditorDialog(
     members: List<GroupMember>,
+    existingTask: GroupTask?,
     isSubmitting: Boolean,
     onDismiss: () -> Unit,
-    onSave: (String, String, String, String, String, TaskPriority, () -> Unit, (String) -> Unit) -> Unit
+    onSave: (String, String, String, String, String, TaskPriority, TaskStatus, () -> Unit, (String) -> Unit) -> Unit
 ) {
-    var title by rememberSaveable { mutableStateOf("") }
-    var description by rememberSaveable { mutableStateOf("") }
-    var dueDate by rememberSaveable { mutableStateOf("") }
-    var priorityName by rememberSaveable { mutableStateOf(TaskPriority.MEDIUM.name) }
+    val formKey = existingTask?.id ?: "new_task"
+    var title by rememberSaveable(formKey) { mutableStateOf(existingTask?.title.orEmpty()) }
+    var description by rememberSaveable(formKey) { mutableStateOf(existingTask?.description.orEmpty()) }
+    var dueDate by rememberSaveable(formKey) { mutableStateOf(existingTask?.dueDate.orEmpty()) }
+    var priorityName by rememberSaveable(formKey) { mutableStateOf((existingTask?.parsedPriority ?: TaskPriority.MEDIUM).name) }
     val priority = TaskPriority.entries.firstOrNull { it.name == priorityName } ?: TaskPriority.MEDIUM
-    var selectedMemberId by rememberSaveable(members.firstOrNull()?.userId) {
-        mutableStateOf(members.firstOrNull()?.userId.orEmpty())
+    var statusName by rememberSaveable(formKey) { mutableStateOf((existingTask?.parsedStatus ?: TaskStatus.PENDING).name) }
+    val status = TaskStatus.entries.firstOrNull { it.name == statusName } ?: TaskStatus.PENDING
+    var selectedMemberId by rememberSaveable(formKey, members.firstOrNull()?.userId) {
+        mutableStateOf(existingTask?.assignedToUid?.takeIf { it.isNotBlank() } ?: members.firstOrNull()?.userId.orEmpty())
     }
     val selectedMember = members.firstOrNull { it.userId == selectedMemberId } ?: members.firstOrNull()
-    var errorText by rememberSaveable { mutableStateOf<String?>(null) }
+    var errorText by rememberSaveable(formKey) { mutableStateOf<String?>(null) }
 
     AlertDialog(
         onDismissRequest = { if (!isSubmitting) onDismiss() },
@@ -350,7 +390,7 @@ private fun CreateTaskDialog(
         containerColor = CardBackground,
         title = {
             Text(
-                text = "Assign Group Task",
+                text = if (existingTask == null) "Assign Group Task" else "Edit Task",
                 style = MaterialTheme.typography.titleLarge.copy(color = MainText, fontWeight = FontWeight.Bold)
             )
         },
@@ -416,11 +456,27 @@ private fun CreateTaskDialog(
                         )
                     }
                 }
+                if (existingTask != null) {
+                    Text("Status", style = MaterialTheme.typography.labelLarge.copy(color = MainText))
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(TaskStatus.entries) { s ->
+                            FilterChip(
+                                selected = status == s,
+                                onClick = { statusName = s.name },
+                                label = { Text(s.label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = PrimaryIndigoSoft,
+                                    selectedLabelColor = PrimaryIndigo
+                                )
+                            )
+                        }
+                    }
+                }
             }
         },
         confirmButton = {
             PrimaryButton(
-                text = "Assign Task",
+                text = if (existingTask == null) "Assign Task" else "Save Changes",
                 isLoading = isSubmitting,
                 enabled = !isSubmitting && title.isNotBlank() && selectedMember != null,
                 onClick = {
@@ -433,6 +489,7 @@ private fun CreateTaskDialog(
                         m.name.ifBlank { m.email },
                         dueDate,
                         priority,
+                        status,
                         onDismiss,
                         { err -> errorText = err }
                     )

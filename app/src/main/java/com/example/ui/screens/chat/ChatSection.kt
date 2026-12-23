@@ -1,32 +1,43 @@
 package com.example.ui.screens.chat
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -42,51 +53,97 @@ import com.example.ui.components.TravelTextField
 import com.example.ui.theme.BorderSlate
 import com.example.ui.theme.CardBackground
 import com.example.ui.theme.MainText
+import com.example.ui.theme.PrimaryBackground
 import com.example.ui.theme.PrimaryIndigo
 import com.example.ui.theme.SecondaryText
 import com.example.utils.Formatters
+import kotlinx.coroutines.launch
 
 @Composable
 fun ChatSection(
     messages: List<ChatMessage>,
     currentUserId: String,
     isBusy: Boolean,
+    hasMoreMessages: Boolean = false,
+    isLoadingMore: Boolean = false,
+    onLoadMore: () -> Unit = {},
     onStartPolling: () -> Unit,
     onStopPolling: () -> Unit,
     onSendMessage: (String) -> Unit
 ) {
     var draft by rememberSaveable { mutableStateOf("") }
+    val listState = rememberLazyListState()
+    val coroutineScope = rememberCoroutineScope()
 
     DisposableEffect(Unit) {
         onStartPolling()
         onDispose { onStopPolling() }
     }
 
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text(
-            text = "Group Chat",
-            style = MaterialTheme.typography.titleMedium.copy(
-                color = MainText,
-                fontWeight = FontWeight.Bold
+    val sendAction: () -> Unit = {
+        val text = draft.trim()
+        if (text.isNotEmpty() && !isBusy) {
+            onSendMessage(text)
+            draft = ""
+            if (messages.isNotEmpty()) {
+                coroutineScope.launch { listState.animateScrollToItem(0) }
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(PrimaryBackground)
+            .testTag("chat_section")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 10.dp)
+        ) {
+            Text(
+                text = "Group Chat",
+                style = MaterialTheme.typography.titleMedium.copy(
+                    color = MainText,
+                    fontWeight = FontWeight.Bold
+                )
             )
-        )
-        Text(
-            text = "Messages sync automatically in real time.",
-            style = MaterialTheme.typography.bodySmall.copy(color = SecondaryText)
-        )
+            Text(
+                text = "Messages sync automatically in real time.",
+                style = MaterialTheme.typography.bodySmall.copy(color = SecondaryText)
+            )
+        }
 
         if (messages.isEmpty()) {
-            EmptyStateCard(
-                title = "Start the conversation",
-                description = "Coordinate meetups, flight arrivals, and daily plans with your travel group.",
-                icon = Icons.Outlined.ChatBubbleOutline
-            )
-        } else {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp),
+                contentAlignment = Alignment.Center
             ) {
-                messages.forEach { msg ->
+                EmptyStateCard(
+                    title = "Start the conversation",
+                    description = "Coordinate meetups, flight arrivals, and daily plans with your travel group.",
+                    icon = Icons.Outlined.ChatBubbleOutline
+                )
+            }
+        } else {
+            LazyColumn(
+                state = listState,
+                reverseLayout = true,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .testTag("chat_messages_list"),
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.Bottom)
+            ) {
+                items(
+                    items = messages,
+                    key = { it.id.ifBlank { "${it.senderId}_${it.createdAt}_${it.content.hashCode()}" } }
+                ) { msg ->
                     val isMine = currentUserId.isNotBlank() && msg.senderId == currentUserId
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -131,57 +188,84 @@ fun ChatSection(
                         }
                     }
                 }
+
+                if (hasMoreMessages) {
+                    item(key = "load_older_messages") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (isLoadingMore) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(24.dp),
+                                    strokeWidth = 2.dp,
+                                    color = PrimaryIndigo
+                                )
+                            } else {
+                                TextButton(
+                                    onClick = onLoadMore,
+                                    modifier = Modifier.testTag("chat_load_more_button")
+                                ) {
+                                    Text(
+                                        text = "Load older messages",
+                                        color = PrimaryIndigo,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        Spacer(Modifier.height(4.dp))
+        HorizontalDivider(color = BorderSlate)
 
-        // Message Composer
-        Row(
+        // Fixed Bottom Message Composer
+        Surface(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
+            color = CardBackground,
+            tonalElevation = 2.dp
         ) {
-            TravelTextField(
-                value = draft,
-                onValueChange = { draft = it },
-                label = "Message",
-                placeholder = "Write a message to the group...",
-                singleLine = false,
-                maxLines = 3,
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                keyboardActions = KeyboardActions(
-                    onSend = {
-                        if (draft.isNotBlank()) {
-                            onSendMessage(draft)
-                            draft = ""
-                        }
-                    }
-                ),
-                modifier = Modifier.weight(1f),
-                testTag = "chat_message_input"
-            )
-            Spacer(Modifier.width(8.dp))
-            FilledIconButton(
-                onClick = {
-                    if (draft.isNotBlank()) {
-                        onSendMessage(draft)
-                        draft = ""
-                    }
-                },
-                enabled = draft.isNotBlank() && !isBusy,
-                colors = IconButtonDefaults.filledIconButtonColors(
-                    containerColor = PrimaryIndigo,
-                    contentColor = Color.White
-                ),
+            Row(
                 modifier = Modifier
-                    .size(52.dp)
-                    .testTag("chat_send_button")
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.Send,
-                    contentDescription = "Send message"
+                TravelTextField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    label = "Message",
+                    placeholder = "Write a message to the group...",
+                    singleLine = false,
+                    maxLines = 3,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(onSend = { sendAction() }),
+                    modifier = Modifier.weight(1f),
+                    testTag = "chat_message_input"
                 )
+                Spacer(Modifier.width(8.dp))
+                FilledIconButton(
+                    onClick = sendAction,
+                    enabled = draft.isNotBlank() && !isBusy,
+                    colors = IconButtonDefaults.filledIconButtonColors(
+                        containerColor = PrimaryIndigo,
+                        contentColor = Color.White
+                    ),
+                    modifier = Modifier
+                        .size(52.dp)
+                        .testTag("chat_send_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.Send,
+                        contentDescription = "Send message"
+                    )
+                }
             }
         }
     }
 }
+

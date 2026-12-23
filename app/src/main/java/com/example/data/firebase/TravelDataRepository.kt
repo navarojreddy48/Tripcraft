@@ -61,6 +61,9 @@ interface TravelDataRepository {
     suspend fun resetInviteCode(groupId: String): Result<String>
     suspend fun updateMemberRole(groupId: String, targetUserId: String, newRole: GroupRole): Result<Unit>
     suspend fun removeMember(groupId: String, targetUserId: String): Result<Unit>
+    suspend fun leaveGroup(groupId: String): Result<Unit>
+    suspend fun transferOwnership(groupId: String, newAdminUid: String): Result<Unit>
+    suspend fun deleteGroup(groupId: String, confirmName: String): Result<Unit>
     suspend fun setAutoApproveExpenses(groupId: String, enabled: Boolean): Result<Unit>
     suspend fun setTripCompleted(groupId: String, completed: Boolean): Result<Unit>
 
@@ -69,7 +72,7 @@ interface TravelDataRepository {
     fun observeGroupSettlements(groupId: String): Flow<List<Settlement>>
     fun observeGroupItinerary(groupId: String): Flow<List<ItineraryItem>>
     fun observeGroupMovements(groupId: String): Flow<List<MovementRecord>>
-    fun observeGroupChatMessages(groupId: String): Flow<List<ChatMessage>>
+    fun observeGroupChatMessages(groupId: String, limit: Long = 50L): Flow<List<ChatMessage>>
     fun observeGroupPolls(groupId: String): Flow<List<Poll>>
     fun observeGroupActivities(groupId: String): Flow<List<ActivityLog>>
     fun observeGroupBudget(groupId: String): Flow<TripBudget?>
@@ -80,6 +83,8 @@ interface TravelDataRepository {
 
     // Expenses & Receipts
     suspend fun addExpense(groupId: String, request: CreateExpenseRequest): Result<Expense>
+    suspend fun updateExpense(groupId: String, expenseId: String, request: CreateExpenseRequest): Result<Expense>
+    suspend fun deleteExpense(groupId: String, expenseId: String, receiptId: String?): Result<Unit>
     suspend fun approveExpense(groupId: String, expenseId: String): Result<Unit>
     suspend fun rejectExpense(groupId: String, expenseId: String, reason: String): Result<Unit>
     suspend fun fetchReceipt(groupId: String, receiptId: String): Result<ExpenseReceipt>
@@ -114,6 +119,7 @@ interface TravelDataRepository {
     suspend fun getGroupItinerarySnapshot(groupId: String): Result<List<ItineraryItem>>
     suspend fun addItineraryItem(groupId: String, request: CreateItineraryItemRequest): Result<ItineraryItem>
     suspend fun updateItineraryItem(groupId: String, itemId: String, request: UpdateItineraryItemRequest): Result<Unit>
+    suspend fun deleteItineraryItem(groupId: String, itemId: String): Result<Unit>
     suspend fun reorderItinerary(groupId: String, dayNumber: Int, orderedItemIds: List<String>): Result<Unit>
     suspend fun importItineraryItems(
         groupId: String,

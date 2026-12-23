@@ -13,8 +13,10 @@ import com.example.data.models.MemberSpend
 import com.example.data.models.Settlement
 import com.example.data.models.SettlementSuggestion
 import com.example.data.models.SettlementSummary
+import com.example.data.models.SplitType
 import com.example.data.models.TripBudget
 import kotlin.math.abs
+import kotlin.math.floor
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.min
@@ -35,6 +37,155 @@ object TravelFinanceCalculator {
     fun fromPaise(paise: Long): Double = paise / 100.0
 
     private fun roundCurrency(value: Double): Double = fromPaise(toPaise(value))
+
+    /**
+     * Allocates [amountPaise] across [participants] strictly in whole integer paise so the parts
+     * always add up EXACTLY to [amountPaise]. Uses the Largest Remainder Method (Hamilton apportionment)
+     * for percentage and share-based splits.
+     */
+    fun computeSplitPaise(
+        amountPaise: Long,
+        participants: List<String>,
+        splitType: SplitType,
+        inputs: Map<String, Double> = emptyMap()
+    ): Result<Map<String, Long>> {
+        val cleanParticipants = participants.distinct().filter { it.isNotBlank() }
+        if (cleanParticipants.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Select at least one member to split this expense."))
+        }
+        if (amountPaise <= 0L) {
+            return Result.failure(IllegalArgumentException("Expense amount must be greater than zero."))
+        }
+
+        return when (splitType) {
+            SplitType.EQUAL -> {
+                val base = amountPaise / cleanParticipants.size
+                val remainder = amountPaise - (base * cleanParticipants.size)
+                val map = LinkedHashMap<String, Long>(cleanParticipants.size)
+                cleanParticipants.forEachIndexed { idx, uid ->
+                    map[uid] = base + if (idx < remainder) 1L else 0L
+                }
+                Result.success(map)
+            }
+
+            SplitType.EXACT -> {
+                val map = LinkedHashMap<String, Long>(cleanParticipants.size)
+                var sumPaise = 0L
+                for (uid in cleanParticipants) {
+                    val raw = inputs[uid] ?: 0.0
+                    if (!raw.isFinite() || raw < 0.0) {
+                        return Result.failure(IllegalArgumentException("Exact amounts must be zero or greater."))
+                    }
+                    val p = toPaise(raw)
+                    map[uid] = p
+                    sumPaise += p
+                }
+                if (sumPaise != amountPaise) {
+                    return Result.failure(
+                        IllegalArgumentException(
+                            "Exact amounts must add up to ${Formatters.formatCurrency(fromPaise(amountPaise))} " +
+                                "(currently ${Formatters.formatCurrency(fromPaise(sumPaise))})."
+                        )
+                    )
+                }
+                Result.success(map)
+            }
+
+            SplitType.PERCENTAGE -> {
+                val pcts = cleanParticipants.map { uid ->
+                    val raw = inputs[uid] ?: 0.0
+                    if (!raw.isFinite() || raw < 0.0) {
+                        return Result.failure(IllegalArgumentException("Percentages must be zero or greater."))
+                    }
+                    uid to raw
+                }
+                val totalPct = pcts.sumOf { it.second }
+                if (abs(totalPct - 100.0) > 0.01) {
+                    return Result.failure(
+                        IllegalArgumentException(
+                            "Percentages must add up to 100% (currently ${String.format(java.util.Locale.US, "%.2f", totalPct)}%)."
+                        )
+                    )
+                }
+                Result.success(allocateByWeights(amountPaise, pcts, totalPct))
+            }
+
+            SplitType.SHARES -> {
+                val weights = cleanParticipants.map { uid ->
+                    val raw = inputs[uid] ?: 0.0
+                    if (!raw.isFinite() || raw < 0.0) {
+                        return Result.failure(IllegalArgumentException("Shares must be zero or greater."))
+                    }
+                    uid to raw
+                }
+                val totalWeight = weights.sumOf { it.second }
+                if (totalWeight <= 0.0) {
+                    return Result.failure(IllegalArgumentException("Enter at least one share greater than zero."))
+                }
+                Result.success(allocateByWeights(amountPaise, weights, totalWeight))
+            }
+        }
+    }
+
+    private fun allocateByWeights(
+        amountPaise: Long,
+        weights: List<Pair<String, Double>>,
+        totalWeight: Double
+    ): Map<String, Long> {
+        data class Entry(val idx: Int, val uid: String, var paise: Long, val remainder: Double)
+
+        val entries = weights.mapIndexed { idx, (uid, weight) ->
+            val exact = (amountPaise.toDouble() * weight) / totalWeight
+            val floored = floor(exact).toLong().coerceAtLeast(0L)
+            Entry(idx = idx, uid = uid, paise = floored, remainder = exact - floored)
+        }
+        val remaining = (amountPaise - entries.sumOf { it.paise }).coerceAtLeast(0L).toInt()
+        val ranked = entries.sortedWith(
+            compareByDescending<Entry> { it.remainder }.thenBy { it.idx }
+        )
+        for (i in 0 until min(remaining, ranked.size)) {
+            ranked[i].paise += 1L
+        }
+        val result = LinkedHashMap<String, Long>(entries.size)
+        entries.forEach { result[it.uid] = it.paise }
+        return result
+    }
+
+    /**
+     * Resolves an expense's per-member share in integer paise.
+     * Supports stored unequal splits while remaining 100% backward-compatible with old expenses
+     * that only have `splitBetween`.
+     */
+    fun resolveExpenseSharesPaise(expense: Expense): Map<String, Long> {
+        val amountP = toPaise(expense.amount)
+        if (amountP <= 0L) return emptyMap()
+        if (expense.splitShares.isNotEmpty()) {
+            val mapped = LinkedHashMap<String, Long>(expense.splitShares.size)
+            var valid = true
+            var sum = 0L
+            for ((uid, rupeeShare) in expense.splitShares) {
+                if (uid.isBlank() || !rupeeShare.isFinite() || rupeeShare < 0.0) {
+                    valid = false
+                    break
+                }
+                val p = toPaise(rupeeShare)
+                mapped[uid] = p
+                sum += p
+            }
+            if (valid && sum == amountP) {
+                return mapped
+            }
+        }
+        val participants = expense.splitBetween.distinct().filter { it.isNotBlank() }
+        if (participants.isEmpty()) return emptyMap()
+        val base = amountP / participants.size
+        val remainder = amountP - (base * participants.size)
+        val fallback = LinkedHashMap<String, Long>(participants.size)
+        participants.forEachIndexed { idx, uid ->
+            fallback[uid] = base + if (idx < remainder) 1L else 0L
+        }
+        return fallback
+    }
 
     fun computeBalances(
         members: List<GroupMember>,
@@ -64,16 +215,11 @@ object TravelFinanceCalculator {
                     nameById[expense.paidById] = expense.paidByName.ifBlank { "Traveler" }
                 }
             }
-            val participants = expense.splitBetween.distinct().filter { it.isNotBlank() }
-            if (participants.isNotEmpty()) {
-                val baseShare = amountP / participants.size
-                val remainder = amountP - (baseShare * participants.size)
-                participants.forEachIndexed { idx, uid ->
-                    val extra = if (idx < remainder) 1L else 0L
-                    sharePaise[uid] = (sharePaise[uid] ?: 0L) + baseShare + extra
-                    if (uid !in nameById) {
-                        nameById[uid] = "Traveler"
-                    }
+            val shares = resolveExpenseSharesPaise(expense)
+            shares.forEach { (uid, shareP) ->
+                sharePaise[uid] = (sharePaise[uid] ?: 0L) + shareP
+                if (uid !in nameById) {
+                    nameById[uid] = "Traveler"
                 }
             }
         }
@@ -244,15 +390,9 @@ object TravelFinanceCalculator {
         // Member approved spending is tracked by each member's approved share
         val memberSharePaise = mutableMapOf<String, Long>()
         for (exp in approved) {
-            val participants = exp.splitBetween.distinct().filter { it.isNotBlank() }
-            if (participants.isNotEmpty()) {
-                val amountP = toPaise(exp.amount)
-                val baseShare = amountP / participants.size
-                val remainder = amountP - (baseShare * participants.size)
-                participants.forEachIndexed { idx, uid ->
-                    val extra = if (idx < remainder) 1L else 0L
-                    memberSharePaise[uid] = (memberSharePaise[uid] ?: 0L) + baseShare + extra
-                }
+            val shares = resolveExpenseSharesPaise(exp)
+            shares.forEach { (uid, shareP) ->
+                memberSharePaise[uid] = (memberSharePaise[uid] ?: 0L) + shareP
             }
         }
 

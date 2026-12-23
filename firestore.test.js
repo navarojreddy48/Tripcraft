@@ -1643,3 +1643,353 @@ test("Group destination coordinates are optional, validated, admin-only, and blo
   await assertSucceeds(batch.commit());
 });
 
+test("Pending expense edit/delete by creator, admin delete any expense, and unequal splits", async () => {
+  await seedGroupWithMembers("grp_exp_crud", false);
+  const now = pastDate(10000);
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const memberDb = testEnv.authenticatedContext(MEMBER_UID).firestore();
+  const coAdminDb = testEnv.authenticatedContext(COADMIN_UID).firestore();
+  const groupRef = "groups/grp_exp_crud";
+
+  // Creator creates a pending expense with unequal split fields
+  await assertSucceeds(
+    memberDb.doc(`${groupRef}/expenses/exp_pending`).set({
+      groupId: "grp_exp_crud",
+      groupName: "Kyoto Trip",
+      description: "Initial Taxi",
+      amount: 1000,
+      currency: "INR",
+      category: "Transportation",
+      paidById: MEMBER_UID,
+      paidByName: "Charlie",
+      splitBetween: [ADMIN_UID, MEMBER_UID],
+      splitType: "exact",
+      splitShares: { [ADMIN_UID]: 600, [MEMBER_UID]: 400 },
+      splitInputs: { [ADMIN_UID]: 600, [MEMBER_UID]: 400 },
+      perPersonShare: 0,
+      status: "pending",
+      createdByUid: MEMBER_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Invalid splitType fails
+  await assertFails(
+    memberDb.doc(`${groupRef}/expenses/exp_bad_split`).set({
+      groupId: "grp_exp_crud",
+      groupName: "Kyoto Trip",
+      description: "Bad Split",
+      amount: 100,
+      currency: "INR",
+      category: "Food",
+      paidById: MEMBER_UID,
+      paidByName: "Charlie",
+      splitBetween: [MEMBER_UID],
+      splitType: "bogus",
+      perPersonShare: 100,
+      status: "pending",
+      createdByUid: MEMBER_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Creator can edit their own pending expense (including amount and split)
+  await assertSucceeds(
+    memberDb.doc(`${groupRef}/expenses/exp_pending`).update({
+      description: "Airport Taxi",
+      amount: 1200,
+      splitType: "percentage",
+      splitShares: { [ADMIN_UID]: 600, [MEMBER_UID]: 600 },
+      splitInputs: { [ADMIN_UID]: 50, [MEMBER_UID]: 50 },
+      perPersonShare: 0,
+      updatedAt: pastDate(2000),
+    })
+  );
+
+  // Co-admin (not creator) cannot edit creator's pending expense fields
+  await assertFails(
+    coAdminDb.doc(`${groupRef}/expenses/exp_pending`).update({
+      description: "Tampered",
+      amount: 9999,
+      updatedAt: pastDate(1500),
+    })
+  );
+
+  // Creator cannot self-approve while editing
+  await assertFails(
+    memberDb.doc(`${groupRef}/expenses/exp_pending`).update({
+      description: "Sneaky approve",
+      status: "approved",
+      updatedAt: pastDate(1500),
+    })
+  );
+
+  // Seed receipt + comment from another user on pending expense
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.doc(`${groupRef}/receipts/rec_pending`).set({
+      groupId: "grp_exp_crud",
+      expenseId: "exp_pending",
+      fileName: "taxi.jpg",
+      mimeType: "image/jpeg",
+      sizeBytes: 1024,
+      dataBase64: "AAAA",
+      uploadedByUid: COADMIN_UID,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.doc(`${groupRef}/expenses/exp_pending/comments/c1`).set({
+      groupId: "grp_exp_crud",
+      expenseId: "exp_pending",
+      senderId: ADMIN_UID,
+      senderName: "Alice",
+      text: "Please confirm fare",
+      createdAt: now,
+      updatedAt: now,
+    });
+    // Legacy approved expense (no splitType/splitShares)
+    await db.doc(`${groupRef}/expenses/exp_approved`).set({
+      groupId: "grp_exp_crud",
+      groupName: "Kyoto Trip",
+      description: "Old Dinner",
+      amount: 900,
+      currency: "INR",
+      category: "Food",
+      paidById: ADMIN_UID,
+      paidByName: "Alice",
+      splitBetween: [ADMIN_UID, MEMBER_UID],
+      perPersonShare: 450,
+      status: "approved",
+      createdByUid: MEMBER_UID,
+      createdAt: now,
+      updatedAt: now,
+    });
+  });
+
+  // Creator cannot edit or delete an already approved expense
+  await assertFails(
+    memberDb.doc(`${groupRef}/expenses/exp_approved`).update({
+      description: "Edited approved",
+      updatedAt: pastDate(1000),
+    })
+  );
+  await assertFails(memberDb.doc(`${groupRef}/expenses/exp_approved`).delete());
+
+  // Creator CAN delete their own pending expense along with its receipt & comments
+  await assertSucceeds(memberDb.doc(`${groupRef}/expenses/exp_pending/comments/c1`).delete());
+  await assertSucceeds(memberDb.doc(`${groupRef}/receipts/rec_pending`).delete());
+  await assertSucceeds(memberDb.doc(`${groupRef}/expenses/exp_pending`).delete());
+
+  // Co-admin cannot delete an approved expense, Admin CAN delete any expense
+  await assertFails(coAdminDb.doc(`${groupRef}/expenses/exp_approved`).delete());
+  await assertSucceeds(adminDb.doc(`${groupRef}/expenses/exp_approved`).delete());
+});
+
+test("Itinerary move to another day and delete; task editing by leaders", async () => {
+  await seedGroupWithMembers("grp_plan_ops", false);
+  const now = pastDate(10000);
+  const coAdminDb = testEnv.authenticatedContext(COADMIN_UID).firestore();
+  const memberDb = testEnv.authenticatedContext(MEMBER_UID).firestore();
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.doc("groups/grp_plan_ops/itinerary/stop_1").set({
+      dayNumber: 1,
+      title: "Fushimi Inari",
+      description: "Torii gates",
+      location: "Kyoto",
+      startTime: "09:00",
+      durationMinutes: 90,
+      type: "place",
+      status: "planned",
+      order: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.doc("groups/grp_plan_ops/tasks/task_1").set({
+      groupId: "grp_plan_ops",
+      title: "Book JR Pass",
+      description: "7-day pass",
+      assignedToUid: MEMBER_UID,
+      assignedToName: "Charlie",
+      createdByUid: ADMIN_UID,
+      createdByName: "Alice",
+      dueDate: "2026-10-15",
+      priority: "medium",
+      status: "pending",
+      createdAt: now,
+      updatedAt: now,
+    });
+  });
+
+  // Member cannot move/delete itinerary stop or edit full task details
+  await assertFails(
+    memberDb.doc("groups/grp_plan_ops/itinerary/stop_1").update({
+      dayNumber: 2,
+      order: 0,
+      updatedAt: pastDate(1000),
+    })
+  );
+  await assertFails(memberDb.doc("groups/grp_plan_ops/itinerary/stop_1").delete());
+  await assertFails(
+    memberDb.doc("groups/grp_plan_ops/tasks/task_1").update({
+      title: "Tampered Title",
+      updatedAt: pastDate(1000),
+    })
+  );
+
+  // Co-admin (leader) can move itinerary stop to Day 2, delete it, and edit task details
+  await assertSucceeds(
+    coAdminDb.doc("groups/grp_plan_ops/itinerary/stop_1").update({
+      dayNumber: 2,
+      order: 1,
+      updatedAt: pastDate(1000),
+    })
+  );
+  await assertSucceeds(coAdminDb.doc("groups/grp_plan_ops/itinerary/stop_1").delete());
+  await assertSucceeds(
+    coAdminDb.doc("groups/grp_plan_ops/tasks/task_1").update({
+      title: "Book Regional Rail Pass",
+      priority: "high",
+      status: "in_progress",
+      updatedAt: pastDate(1000),
+    })
+  );
+});
+
+test("Group leave, ownership transfer, and cascading group deletion", async () => {
+  await seedGroupWithMembers("grp_lifecycle", false);
+  const now = pastDate(10000);
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const coAdminDb = testEnv.authenticatedContext(COADMIN_UID).firestore();
+  const memberDb = testEnv.authenticatedContext(MEMBER_UID).firestore();
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.doc("inviteCodes/KYOTO26").set({
+      groupId: "grp_lifecycle",
+      adminUid: ADMIN_UID,
+      createdAt: now,
+    });
+    await db.doc(`groups/grp_lifecycle/members/${ADMIN_UID}`).set({
+      userId: ADMIN_UID,
+      name: "Alice",
+      email: "alice@example.com",
+      role: "admin",
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.doc(`groups/grp_lifecycle/members/${COADMIN_UID}`).set({
+      userId: COADMIN_UID,
+      name: "Bob",
+      email: "bob@example.com",
+      role: "co-admin",
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.doc(`groups/grp_lifecycle/members/${MEMBER_UID}`).set({
+      userId: MEMBER_UID,
+      name: "Charlie",
+      email: "charlie@example.com",
+      role: "member",
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.doc("groups/grp_lifecycle/messages/m1").set({
+      groupId: "grp_lifecycle",
+      senderId: MEMBER_UID,
+      senderName: "Charlie",
+      content: "Hello!",
+      createdAt: now,
+    });
+    await db.doc("groups/grp_lifecycle/activities/a1").set({
+      groupId: "grp_lifecycle",
+      groupName: "Kyoto Trip",
+      type: "group",
+      userId: ADMIN_UID,
+      userName: "Alice",
+      description: "Created group",
+      createdAt: now,
+    });
+  });
+
+  // Paginated chat query ordered descending works for members
+  await assertSucceeds(
+    memberDb.collection("groups/grp_lifecycle/messages").orderBy("createdAt", "desc").limit(50).get()
+  );
+
+  // Admin cannot leave without transferring ownership first
+  await assertFails(
+    adminDb.doc("groups/grp_lifecycle").update({
+      memberUids: [COADMIN_UID, MEMBER_UID],
+      updatedAt: pastDate(1000),
+    })
+  );
+
+  // Non-admin member CAN leave atomically
+  const leaveBatch = memberDb.batch();
+  leaveBatch.delete(memberDb.doc(`groups/grp_lifecycle/members/${MEMBER_UID}`));
+  leaveBatch.update(memberDb.doc("groups/grp_lifecycle"), {
+    memberUids: [ADMIN_UID, COADMIN_UID],
+    coAdminUids: [COADMIN_UID],
+    updatedAt: pastDate(1000),
+  });
+  await assertSucceeds(leaveBatch.commit());
+
+  // Non-admin cannot transfer ownership
+  await assertFails(
+    coAdminDb.doc("groups/grp_lifecycle").update({
+      adminUid: COADMIN_UID,
+      updatedAt: pastDate(900),
+    })
+  );
+
+  // Messages and activities cannot be deleted while group is active
+  await assertFails(adminDb.doc("groups/grp_lifecycle/messages/m1").delete());
+  await assertFails(adminDb.doc("groups/grp_lifecycle/activities/a1").delete());
+
+  // Admin transfers ownership to Bob in one atomic batch (with invite code rotation)
+  const transferBatch = adminDb.batch();
+  transferBatch.update(adminDb.doc("groups/grp_lifecycle"), {
+    adminUid: COADMIN_UID,
+    coAdminUids: [ADMIN_UID],
+    inviteCode: "NEWCODE1",
+    updatedAt: pastDate(800),
+  });
+  transferBatch.update(adminDb.doc(`groups/grp_lifecycle/members/${COADMIN_UID}`), {
+    role: "admin",
+    updatedAt: pastDate(800),
+  });
+  transferBatch.update(adminDb.doc(`groups/grp_lifecycle/members/${ADMIN_UID}`), {
+    role: "co-admin",
+    updatedAt: pastDate(800),
+  });
+  transferBatch.delete(adminDb.doc("inviteCodes/KYOTO26"));
+  transferBatch.set(adminDb.doc("inviteCodes/NEWCODE1"), {
+    groupId: "grp_lifecycle",
+    adminUid: COADMIN_UID,
+    createdAt: pastDate(800),
+  });
+  await assertSucceeds(transferBatch.commit());
+
+  // Old admin can no longer delete the group; new admin (Bob) marks deleting and purges subcollections
+  await assertFails(adminDb.doc("groups/grp_lifecycle").delete());
+  await assertSucceeds(
+    coAdminDb.doc("groups/grp_lifecycle").update({
+      status: "deleting",
+      updatedAt: pastDate(700),
+    })
+  );
+  await assertSucceeds(coAdminDb.doc("groups/grp_lifecycle/messages/m1").delete());
+  await assertSucceeds(coAdminDb.doc("groups/grp_lifecycle/activities/a1").delete());
+  const deleteFinalBatch = coAdminDb.batch();
+  deleteFinalBatch.delete(coAdminDb.doc(`groups/grp_lifecycle/members/${ADMIN_UID}`));
+  deleteFinalBatch.delete(coAdminDb.doc(`groups/grp_lifecycle/members/${COADMIN_UID}`));
+  deleteFinalBatch.delete(coAdminDb.doc("inviteCodes/NEWCODE1"));
+  deleteFinalBatch.delete(coAdminDb.doc("groups/grp_lifecycle"));
+  await assertSucceeds(deleteFinalBatch.commit());
+});
+
+

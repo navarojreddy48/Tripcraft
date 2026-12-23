@@ -85,6 +85,18 @@ service cloud.firestore {
              );
     }
 
+    function isGroupBeingDeleted(groupId) {
+      return isGroupAdmin(groupId) && groupDoc(groupId).status == 'deleting';
+    }
+
+    function expenseDoc(groupId, expenseId) {
+      return get(/databases/$(database)/documents/groups/$(groupId)/expenses/$(expenseId)).data;
+    }
+
+    function expenseExists(groupId, expenseId) {
+      return exists(/databases/$(database)/documents/groups/$(groupId)/expenses/$(expenseId));
+    }
+
     function pollDoc(groupId, pollId) {
       return get(/databases/$(database)/documents/groups/$(groupId)/polls/$(pollId)).data;
     }
@@ -166,7 +178,7 @@ service cloud.firestore {
              isValidString(data.inviteCode, 4, 24) &&
              (!('lastJoinCode' in data) || data.lastJoinCode == null || isValidString(data.lastJoinCode, 4, 24)) &&
              isValidString(data.currency, 3, 8) &&
-             (!('status' in data) || data.status in ['active', 'completed']) &&
+             (!('status' in data) || data.status in ['active', 'completed', 'deleting']) &&
              (!('reopened' in data) || data.reopened is bool) &&
              (!('completedAt' in data) || data.completedAt == null || isValidTimestamp(data.completedAt)) &&
              isValidString(data.adminUid, 1, 128) &&
@@ -201,6 +213,9 @@ service cloud.firestore {
              isValidString(data.paidByName, 1, 80) &&
              isValidUidList(data.splitBetween, 50) &&
              data.splitBetween.size() >= 1 &&
+             (!('splitType' in data) || data.splitType == null || data.splitType in ['equal', 'exact', 'percentage', 'shares']) &&
+             (!('splitShares' in data) || data.splitShares == null || (data.splitShares is map && data.splitShares.size() <= 50)) &&
+             (!('splitInputs' in data) || data.splitInputs == null || (data.splitInputs is map && data.splitInputs.size() <= 50)) &&
              data.perPersonShare is number && data.perPersonShare >= 0 &&
              data.status in ['pending', 'approved', 'rejected'] &&
              (!('rejectionReason' in data) || data.rejectionReason == null || isValidString(data.rejectionReason, 0, 300)) &&
@@ -450,13 +465,22 @@ service cloud.firestore {
 
       allow create: if isSignedIn() &&
                        isValidId(inviteCode) &&
-                       incoming().adminUid == request.auth.uid &&
                        incoming().keys().hasAll(['groupId', 'adminUid', 'createdAt']) &&
                        incoming().keys().hasOnly(['groupId', 'adminUid', 'createdAt']) &&
                        isValidInviteCode(incoming()) &&
                        groupExistsAfter(incoming().groupId) &&
-                       groupDocAfter(incoming().groupId).adminUid == request.auth.uid &&
-                       groupDocAfter(incoming().groupId).inviteCode == inviteCode;
+                       groupDocAfter(incoming().groupId).inviteCode == inviteCode && (
+                         (
+                           incoming().adminUid == request.auth.uid &&
+                           groupDocAfter(incoming().groupId).adminUid == request.auth.uid
+                         ) ||
+                         (
+                           groupExists(incoming().groupId) &&
+                           groupDoc(incoming().groupId).adminUid == request.auth.uid &&
+                           groupDocAfter(incoming().groupId).adminUid == incoming().adminUid &&
+                           incoming().adminUid in groupDocAfter(incoming().groupId).memberUids
+                         )
+                       );
 
       allow update: if false;
       allow delete: if isSignedIn() && isValidId(inviteCode) && existing().adminUid == request.auth.uid;
@@ -492,11 +516,11 @@ service cloud.firestore {
       allow update: if isSignedIn() &&
                        isValidId(groupId) &&
                        isValidGroup(incoming()) &&
-                       incoming().adminUid == existing().adminUid &&
                        incoming().createdAt == existing().createdAt && (
                          // Action 1: Admin updates group details, settings, status, inviteCode, or rosters
                          (
                            request.auth.uid == existing().adminUid &&
+                           incoming().adminUid == existing().adminUid &&
                            existing().adminUid in incoming().memberUids &&
                            incoming().diff(existing()).affectedKeys().hasOnly([
                              'name', 'destination', 'destinationLatitude', 'destinationLongitude',
@@ -505,15 +529,37 @@ service cloud.firestore {
                              'autoApproveExpenses', 'memberUids', 'coAdminUids', 'updatedAt'
                            ])
                          ) ||
+                         // Action 2: Admin transfers ownership to another current member
+                         (
+                           request.auth.uid == existing().adminUid &&
+                           incoming().adminUid != existing().adminUid &&
+                           incoming().adminUid in existing().memberUids &&
+                           incoming().adminUid in incoming().memberUids &&
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'adminUid', 'coAdminUids', 'inviteCode', 'updatedAt'
+                           ])
+                         ) ||
                          // Action 3: Join group via valid invite code (must match existing inviteCode)
                          (
                            !(request.auth.uid in existing().memberUids) &&
                            request.auth.uid in incoming().memberUids &&
                            incoming().memberUids.size() == existing().memberUids.size() + 1 &&
                            incoming().memberUids.hasAll(existing().memberUids) &&
+                           incoming().adminUid == existing().adminUid &&
                            incoming().inviteCode == existing().inviteCode &&
                            incoming().lastJoinCode == existing().inviteCode &&
                            incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'lastJoinCode', 'updatedAt'])
+                         ) ||
+                         // Action 4: Non-admin member leaves the group
+                         (
+                           request.auth.uid in existing().memberUids &&
+                           request.auth.uid != existing().adminUid &&
+                           !(request.auth.uid in incoming().memberUids) &&
+                           !(request.auth.uid in incoming().coAdminUids) &&
+                           incoming().memberUids.size() == existing().memberUids.size() - 1 &&
+                           existing().memberUids.hasAll(incoming().memberUids) &&
+                           incoming().adminUid == existing().adminUid &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'coAdminUids', 'updatedAt'])
                          )
                        );
 
@@ -555,14 +601,26 @@ service cloud.firestore {
                              request.auth.uid == memberUid &&
                              incoming().role == existing().role &&
                              incoming().diff(existing()).affectedKeys().hasOnly(['name', 'avatarUrl', 'updatedAt'])
+                           ) ||
+                           // Action 3: Ownership transfer updates old admin & new admin roles atomically
+                           (
+                             isGroupAdmin(groupId) &&
+                             groupExistsAfter(groupId) &&
+                             groupDocAfter(groupId).adminUid != groupDoc(groupId).adminUid &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['role', 'updatedAt']) && (
+                               (memberUid == groupDocAfter(groupId).adminUid && incoming().role == 'admin') ||
+                               (memberUid == request.auth.uid && incoming().role in ['co-admin', 'member'])
+                             )
                            )
                          );
 
         allow delete: if isSignedIn() &&
                          isValidId(groupId) &&
-                         isValidId(memberUid) &&
-                         isGroupAdmin(groupId) &&
-                         existing().role != 'admin';
+                         isValidId(memberUid) && (
+                           (isGroupAdmin(groupId) && existing().role != 'admin') ||
+                           (isGroupMember(groupId) && request.auth.uid == memberUid && existing().role != 'admin') ||
+                           isGroupBeingDeleted(groupId)
+                         );
       }
 
       // 3b. Group Expenses, Receipt Reference, & Comments
@@ -582,8 +640,8 @@ service cloud.firestore {
                          ]) &&
                          incoming().keys().hasOnly([
                            'groupId', 'groupName', 'description', 'amount', 'currency', 'category',
-                           'paidById', 'paidByName', 'splitBetween', 'perPersonShare',
-                           'status', 'rejectionReason', 'receiptId', 'receiptFileName',
+                           'paidById', 'paidByName', 'splitBetween', 'splitType', 'splitShares', 'splitInputs',
+                           'perPersonShare', 'status', 'rejectionReason', 'receiptId', 'receiptFileName',
                            'receiptMimeType', 'receiptSizeBytes', 'createdByUid', 'createdAt', 'updatedAt'
                          ]) &&
                          isValidExpense(incoming()) &&
@@ -598,11 +656,11 @@ service cloud.firestore {
                          isValidExpense(incoming()) &&
                          incoming().groupId == existing().groupId &&
                          incoming().createdByUid == existing().createdByUid &&
-                         incoming().amount == existing().amount &&
                          incoming().createdAt == existing().createdAt && (
                            // Action 1: Admin/Co-admin approves or rejects pending expense (no self-approval unless sole leader)
                            (
                              isGroupLeader(groupId) &&
+                             incoming().amount == existing().amount &&
                              existing().status == 'pending' &&
                              incoming().status in ['approved', 'rejected'] &&
                              (
@@ -615,15 +673,35 @@ service cloud.firestore {
                            // Action 2: Expense creator or Leader attaches/replaces/removes receipt reference
                            (
                              isGroupMember(groupId) &&
+                             incoming().amount == existing().amount &&
                              (existing().createdByUid == request.auth.uid || isGroupLeader(groupId)) &&
                              incoming().status == existing().status &&
                              incoming().diff(existing()).affectedKeys().hasOnly([
                                'receiptId', 'receiptFileName', 'receiptMimeType', 'receiptSizeBytes', 'updatedAt'
                              ])
+                           ) ||
+                           // Action 3: Expense creator edits their own pending expense
+                           (
+                             isGroupMember(groupId) &&
+                             existing().createdByUid == request.auth.uid &&
+                             existing().status == 'pending' &&
+                             incoming().status == 'pending' &&
+                             incoming().diff(existing()).affectedKeys().hasOnly([
+                               'description', 'amount', 'currency', 'category',
+                               'paidById', 'paidByName', 'splitBetween',
+                               'splitType', 'splitShares', 'splitInputs',
+                               'perPersonShare', 'updatedAt'
+                             ])
                            )
                          );
 
-        allow delete: if isSignedIn() && isValidId(groupId) && isValidId(expenseId) && isGroupAdmin(groupId);
+        allow delete: if isSignedIn() &&
+                         isValidId(groupId) &&
+                         isValidId(expenseId) &&
+                         isGroupMember(groupId) && (
+                           isGroupAdmin(groupId) ||
+                           (existing().createdByUid == request.auth.uid && existing().status == 'pending')
+                         );
 
         // 3b-i. Expense Comments & Discussion
         match /comments/{commentId} {
@@ -659,8 +737,11 @@ service cloud.firestore {
                            isValidId(groupId) &&
                            isValidId(expenseId) &&
                            isValidId(commentId) &&
-                           isGroupMember(groupId) &&
-                           (existing().senderId == request.auth.uid || isGroupAdmin(groupId));
+                           isGroupMember(groupId) && (
+                             existing().senderId == request.auth.uid ||
+                             isGroupAdmin(groupId) ||
+                             (expenseExists(groupId, expenseId) && expenseDoc(groupId, expenseId).createdByUid == request.auth.uid && expenseDoc(groupId, expenseId).status == 'pending')
+                           );
         }
       }
 
@@ -701,8 +782,11 @@ service cloud.firestore {
         allow delete: if isSignedIn() &&
                          isValidId(groupId) &&
                          isValidId(receiptId) &&
-                         isGroupMember(groupId) &&
-                         (existing().uploadedByUid == request.auth.uid || isGroupLeader(groupId));
+                         isGroupMember(groupId) && (
+                           existing().uploadedByUid == request.auth.uid ||
+                           isGroupLeader(groupId) ||
+                           (expenseExists(groupId, existing().expenseId) && expenseDoc(groupId, existing().expenseId).createdByUid == request.auth.uid && expenseDoc(groupId, existing().expenseId).status == 'pending')
+                         );
       }
 
       // 3c. Group Settlements (Terminal State Locked)
@@ -745,9 +829,10 @@ service cloud.firestore {
         allow delete: if isSignedIn() &&
                          isValidId(groupId) &&
                          isValidId(settlementId) &&
-                         isGroupMember(groupId) &&
-                         existing().status == 'pending' &&
-                         existing().createdByUid == request.auth.uid;
+                         isGroupMember(groupId) && (
+                           (existing().status == 'pending' && existing().createdByUid == request.auth.uid) ||
+                           isGroupBeingDeleted(groupId)
+                         );
       }
 
       // 3d. Smart Itinerary (Admin & Co-admin managed, optional coordinates)
@@ -824,7 +909,7 @@ service cloud.firestore {
                          incoming().status == 'completed' &&
                          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'endedAt', 'updatedAt']);
 
-        allow delete: if false;
+        allow delete: if isSignedIn() && isValidId(groupId) && isValidId(movementId) && isGroupBeingDeleted(groupId);
       }
 
       // 3f. Group Chat Messages (Immutable)
@@ -843,7 +928,7 @@ service cloud.firestore {
                          isGroupMember(groupId);
 
         allow update: if false;
-        allow delete: if false;
+        allow delete: if isSignedIn() && isValidId(groupId) && isValidId(messageId) && isGroupBeingDeleted(groupId);
       }
 
       // 3g. Group Voting Polls (With Closing Deadlines & Privacy Controls)
@@ -934,10 +1019,14 @@ service cloud.firestore {
                            isValidId(groupId) &&
                            isValidId(pollId) &&
                            isValidId(voteUid) &&
-                           request.auth.uid == voteUid &&
-                           isGroupMember(groupId) &&
-                           pollExists(groupId, pollId) &&
-                           isPollOpenAndNotExpired(pollDoc(groupId, pollId));
+                           isGroupMember(groupId) && (
+                             (
+                               request.auth.uid == voteUid &&
+                               pollExists(groupId, pollId) &&
+                               isPollOpenAndNotExpired(pollDoc(groupId, pollId))
+                             ) ||
+                             isGroupBeingDeleted(groupId)
+                           );
         }
       }
 
@@ -961,7 +1050,7 @@ service cloud.firestore {
                          isGroupMember(groupId);
 
         allow update: if false;
-        allow delete: if false;
+        allow delete: if isSignedIn() && isValidId(groupId) && isValidId(activityId) && isGroupBeingDeleted(groupId);
       }
 
       // 3i. Trip Budgets (Admin sets group & member limits; threshold dedup recorded)

@@ -34,7 +34,9 @@ import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CurrencyRupee
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.ReceiptLong
 import androidx.compose.material3.AlertDialog
@@ -79,6 +81,7 @@ import com.example.data.models.GroupMember
 import com.example.data.models.GroupRole
 import com.example.data.models.MemberBalance
 import com.example.data.models.ReceiptAttachmentDraft
+import com.example.data.models.SplitType
 import com.example.data.models.TravelGroup
 import com.example.ui.components.BadgeTone
 import com.example.ui.components.EmptyStateCard
@@ -101,6 +104,7 @@ import com.example.ui.theme.SecondaryText
 import com.example.ui.theme.SuccessGreen
 import com.example.utils.Formatters
 import com.example.utils.ReceiptFileHelper
+import com.example.utils.TravelFinanceCalculator
 import com.example.utils.ValidationUtils
 import com.example.viewmodel.DashboardUiState
 
@@ -236,7 +240,9 @@ fun GroupExpensesSection(
     isLoadingReceipt: Boolean,
     activeCommentsExpense: Expense?,
     activeExpenseComments: List<ExpenseComment>,
-    onAddExpense: (String, Double, ExpenseCategory, String, List<String>, ReceiptAttachmentDraft?, () -> Unit, (String) -> Unit) -> Unit,
+    onAddExpense: (String, Double, ExpenseCategory, String, List<String>, SplitType, Map<String, Double>, ReceiptAttachmentDraft?, () -> Unit, (String) -> Unit) -> Unit,
+    onUpdateExpense: (String, String, Double, ExpenseCategory, String, List<String>, SplitType, Map<String, Double>, () -> Unit, (String) -> Unit) -> Unit = { _, _, _, _, _, _, _, _, _, _ -> },
+    onDeleteExpense: (Expense, () -> Unit, (String) -> Unit) -> Unit = { _, _, _ -> },
     onApproveExpense: (String) -> Unit,
     onRejectExpense: (String, String, () -> Unit, (String) -> Unit) -> Unit,
     onToggleAutoApprove: (Boolean) -> Unit,
@@ -254,6 +260,9 @@ fun GroupExpensesSection(
     val coroutineScope = rememberCoroutineScope()
     var statusFilter by remember { mutableStateOf<ExpenseStatus?>(null) }
     var showAddDialog by rememberSaveable { mutableStateOf(false) }
+    var editingExpenseId by rememberSaveable { mutableStateOf<String?>(null) }
+    var deletingExpenseId by rememberSaveable { mutableStateOf<String?>(null) }
+    var deleteError by rememberSaveable { mutableStateOf<String?>(null) }
     var rejectingExpenseId by rememberSaveable { mutableStateOf<String?>(null) }
     var attachingExpenseId by rememberSaveable { mutableStateOf<String?>(null) }
     var isProcessingQuickReceipt by remember { mutableStateOf(false) }
@@ -457,14 +466,25 @@ fun GroupExpensesSection(
                 } else {
                     null
                 }
+                val memberNames = remember(members) {
+                    members.associate { it.userId to it.name.ifBlank { it.email } }
+                }
+                val isCreatorPending = expense.createdByUid == currentUserId &&
+                    expense.parsedStatus == ExpenseStatus.PENDING
+                val canDelete = currentUserRole == GroupRole.ADMIN || isCreatorPending
                 ExpenseCard(
                     expense = expense,
+                    memberNames = memberNames,
                     canVerify = isPendingLeaderView,
                     canApprove = canApproveThis,
                     selfApprovalBlockedMessage = blockedReason,
                     canAttachReceipt = canEditReceipt,
+                    canEdit = isCreatorPending,
+                    canDelete = canDelete,
                     onApprove = { onApproveExpense(expense.id) },
                     onReject = { rejectingExpenseId = expense.id },
+                    onEdit = { editingExpenseId = expense.id },
+                    onDelete = { deleteError = null; deletingExpenseId = expense.id },
                     onViewReceipt = { onOpenReceipt(expense) },
                     onAttachReceipt = {
                         if (!isProcessingQuickReceipt) {
@@ -482,10 +502,77 @@ fun GroupExpensesSection(
         AddExpenseDialog(
             members = members,
             defaultPayerId = currentUserId.ifBlank { members.firstOrNull()?.userId.orEmpty() },
+            existingExpense = null,
             isSubmitting = isSubmittingExpense,
             onDismiss = { showAddDialog = false },
-            onSubmit = { desc, amount, category, payerId, splitIds, draft, onSuccess, onError ->
-                onAddExpense(desc, amount, category, payerId, splitIds, draft, onSuccess, onError)
+            onSubmit = { desc, amount, category, payerId, splitIds, splitType, splitInputs, draft, onSuccess, onError ->
+                onAddExpense(desc, amount, category, payerId, splitIds, splitType, splitInputs, draft, onSuccess, onError)
+            }
+        )
+    }
+
+    val editingExpense = remember(editingExpenseId, expenses) {
+        editingExpenseId?.let { id -> expenses.firstOrNull { it.id == id } }
+    }
+    editingExpense?.let { target ->
+        AddExpenseDialog(
+            members = members,
+            defaultPayerId = target.paidById.ifBlank { currentUserId },
+            existingExpense = target,
+            isSubmitting = isSubmittingExpense,
+            onDismiss = { editingExpenseId = null },
+            onSubmit = { desc, amount, category, payerId, splitIds, splitType, splitInputs, _, onSuccess, onError ->
+                onUpdateExpense(target.id, desc, amount, category, payerId, splitIds, splitType, splitInputs, onSuccess, onError)
+            }
+        )
+    }
+
+    val deletingExpense = remember(deletingExpenseId, expenses) {
+        deletingExpenseId?.let { id -> expenses.firstOrNull { it.id == id } }
+    }
+    deletingExpense?.let { target ->
+        AlertDialog(
+            onDismissRequest = { if (!isBusy) { deletingExpenseId = null; deleteError = null } },
+            properties = DialogProperties(
+                dismissOnBackPress = !isBusy,
+                dismissOnClickOutside = !isBusy
+            ),
+            containerColor = CardBackground,
+            title = { Text("Delete Expense?", color = MainText, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (deleteError != null) {
+                        ErrorBanner(message = deleteError!!, onDismiss = { deleteError = null })
+                    }
+                    Text(
+                        text = "Delete \"${target.description}\" (${Formatters.formatCurrency(target.amount, target.currency)})? Its attached receipt and comments will also be permanently deleted.",
+                        style = MaterialTheme.typography.bodyMedium.copy(color = SecondaryText)
+                    )
+                }
+            },
+            confirmButton = {
+                PrimaryButton(
+                    text = "Delete",
+                    isLoading = isBusy,
+                    enabled = !isBusy,
+                    onClick = {
+                        deleteError = null
+                        onDeleteExpense(
+                            target,
+                            { deletingExpenseId = null; deleteError = null },
+                            { err -> deleteError = err }
+                        )
+                    },
+                    testTag = "confirm_delete_expense_${target.id}"
+                )
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { deletingExpenseId = null; deleteError = null },
+                    enabled = !isBusy
+                ) {
+                    Text("Cancel", color = SecondaryText)
+                }
             }
         )
     }
@@ -570,12 +657,17 @@ private fun ExpenseStatusFilterRow(
 @Composable
 fun ExpenseCard(
     expense: Expense,
+    memberNames: Map<String, String> = emptyMap(),
     canVerify: Boolean,
     canApprove: Boolean = canVerify,
     selfApprovalBlockedMessage: String? = null,
     canAttachReceipt: Boolean = false,
+    canEdit: Boolean = false,
+    canDelete: Boolean = false,
     onApprove: () -> Unit,
     onReject: () -> Unit,
+    onEdit: (() -> Unit)? = null,
+    onDelete: (() -> Unit)? = null,
     onViewReceipt: (() -> Unit)? = null,
     onAttachReceipt: (() -> Unit)? = null,
     onOpenComments: (() -> Unit)? = null,
@@ -622,13 +714,28 @@ fun ExpenseCard(
 
         Spacer(Modifier.height(10.dp))
 
+        val splitType = expense.parsedSplitType
+        val splitSummary = if (splitType == SplitType.EQUAL) {
+            "Split equally among ${expense.splitBetween.size.coerceAtLeast(1)} member(s)"
+        } else {
+            "Custom split (${splitType.label}) • ${expense.splitBetween.size.coerceAtLeast(1)} member(s)"
+        }
         Text(
-            text = "Paid by ${expense.paidByName.ifBlank { "Member" }} • Split equally among ${expense.splitBetween.size.coerceAtLeast(1)} member(s)",
+            text = "Paid by ${expense.paidByName.ifBlank { "Member" }} • $splitSummary",
             style = MaterialTheme.typography.bodySmall.copy(color = SecondaryText)
         )
-        if (expense.perPersonShare > 0.0) {
+        if (splitType == SplitType.EQUAL && expense.perPersonShare > 0.0) {
             Text(
                 text = "Per person share: ${Formatters.formatCurrency(expense.perPersonShare, expense.currency)}",
+                style = MaterialTheme.typography.labelSmall.copy(color = PrimaryIndigo)
+            )
+        } else if (splitType != SplitType.EQUAL && expense.splitShares.isNotEmpty()) {
+            val breakdown = expense.splitShares.entries.joinToString(" • ") { (uid, share) ->
+                val name = memberNames[uid]?.substringBefore(" ")?.takeIf { it.isNotBlank() } ?: "Member"
+                "$name: ${Formatters.formatCurrency(share, expense.currency)}"
+            }
+            Text(
+                text = breakdown,
                 style = MaterialTheme.typography.labelSmall.copy(color = PrimaryIndigo)
             )
         }
@@ -638,6 +745,34 @@ fun ExpenseCard(
                 text = "Reason: ${expense.rejectionReason}",
                 style = MaterialTheme.typography.bodySmall.copy(color = DangerRed)
             )
+        }
+
+        if ((canEdit && onEdit != null) || (canDelete && onDelete != null)) {
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (canEdit && onEdit != null) {
+                    SecondaryButton(
+                        text = "Edit",
+                        icon = Icons.Outlined.Edit,
+                        onClick = onEdit,
+                        modifier = Modifier.weight(1f),
+                        testTag = "edit_expense_${expense.id}"
+                    )
+                }
+                if (canDelete && onDelete != null) {
+                    SecondaryButton(
+                        text = "Delete",
+                        icon = Icons.Outlined.DeleteOutline,
+                        tint = DangerRed,
+                        onClick = onDelete,
+                        modifier = Modifier.weight(1f),
+                        testTag = "delete_expense_${expense.id}"
+                    )
+                }
+            }
         }
 
         // Receipt & Comments action bar inside group view
@@ -715,26 +850,81 @@ fun ExpenseCard(
 fun AddExpenseDialog(
     members: List<GroupMember>,
     defaultPayerId: String,
+    existingExpense: Expense? = null,
     isSubmitting: Boolean,
     onDismiss: () -> Unit,
-    onSubmit: (String, Double, ExpenseCategory, String, List<String>, ReceiptAttachmentDraft?, () -> Unit, (String) -> Unit) -> Unit
+    onSubmit: (String, Double, ExpenseCategory, String, List<String>, SplitType, Map<String, Double>, ReceiptAttachmentDraft?, () -> Unit, (String) -> Unit) -> Unit
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
-    var description by rememberSaveable { mutableStateOf("") }
-    var amountText by rememberSaveable { mutableStateOf("") }
-    var selectedCategoryName by rememberSaveable { mutableStateOf(ExpenseCategory.FOOD.name) }
+    val formKey = existingExpense?.id ?: "new_expense"
+    val isEditing = existingExpense != null
+
+    var description by rememberSaveable(formKey) { mutableStateOf(existingExpense?.description.orEmpty()) }
+    var amountText by rememberSaveable(formKey) {
+        mutableStateOf(
+            existingExpense?.amount?.let {
+                if (it % 1.0 == 0.0) it.toLong().toString() else String.format(java.util.Locale.US, "%.2f", it)
+            }.orEmpty()
+        )
+    }
+    var selectedCategoryName by rememberSaveable(formKey) {
+        mutableStateOf((existingExpense?.parsedCategory ?: ExpenseCategory.FOOD).name)
+    }
     val selectedCategory = ExpenseCategory.entries.firstOrNull { it.name == selectedCategoryName } ?: ExpenseCategory.FOOD
-    var selectedPayerId by rememberSaveable(defaultPayerId) { mutableStateOf(defaultPayerId) }
-    val defaultSplitIds = remember(members) { members.map { it.userId }.joinToString(",") }
-    var selectedSplitCsv by rememberSaveable(defaultSplitIds) { mutableStateOf(defaultSplitIds) }
+    var selectedPayerId by rememberSaveable(formKey, defaultPayerId) {
+        mutableStateOf(existingExpense?.paidById?.takeIf { it.isNotBlank() } ?: defaultPayerId)
+    }
+    val defaultSplitIds = remember(members, existingExpense) {
+        if (existingExpense != null && existingExpense.splitBetween.isNotEmpty()) {
+            existingExpense.splitBetween.joinToString(",")
+        } else {
+            members.map { it.userId }.joinToString(",")
+        }
+    }
+    var selectedSplitCsv by rememberSaveable(formKey, defaultSplitIds) { mutableStateOf(defaultSplitIds) }
     val selectedSplitIds = remember(selectedSplitCsv, members) {
         val validIds = members.map { it.userId }.toSet()
         selectedSplitCsv.split(",").filter { it.isNotBlank() && (validIds.isEmpty() || it in validIds) }
     }
+    var splitTypeName by rememberSaveable(formKey) {
+        mutableStateOf((existingExpense?.parsedSplitType ?: SplitType.EQUAL).name)
+    }
+    val selectedSplitType = SplitType.entries.firstOrNull { it.name == splitTypeName } ?: SplitType.EQUAL
+
+    val initialInputsEncoded = remember(existingExpense) {
+        val src = when {
+            existingExpense == null -> emptyMap()
+            existingExpense.splitInputs.isNotEmpty() -> existingExpense.splitInputs
+            existingExpense.parsedSplitType == SplitType.EXACT -> existingExpense.splitShares
+            else -> emptyMap()
+        }
+        src.entries.joinToString("|") { (k, v) ->
+            val formatted = if (v % 1.0 == 0.0) v.toLong().toString() else String.format(java.util.Locale.US, "%.2f", v)
+            "$k=$formatted"
+        }
+    }
+    var splitInputsEncoded by rememberSaveable(formKey, initialInputsEncoded) {
+        mutableStateOf(initialInputsEncoded)
+    }
+    val splitInputStrings = remember(splitInputsEncoded) {
+        splitInputsEncoded
+            .split("|")
+            .mapNotNull { entry ->
+                val idx = entry.indexOf('=')
+                if (idx <= 0) null else entry.substring(0, idx) to entry.substring(idx + 1)
+            }
+            .toMap()
+    }
+    val setSplitInput: (String, String) -> Unit = { uid, value ->
+        val updated = splitInputStrings.toMutableMap()
+        updated[uid] = value
+        splitInputsEncoded = updated.entries.joinToString("|") { "${it.key}=${it.value}" }
+    }
+
     var receiptDraft by remember { mutableStateOf<ReceiptAttachmentDraft?>(null) }
     var isProcessingReceipt by remember { mutableStateOf(false) }
-    var errorText by rememberSaveable { mutableStateOf<String?>(null) }
+    var errorText by rememberSaveable(formKey) { mutableStateOf<String?>(null) }
 
     val handleReceiptUri: (Uri?) -> Unit = { uri ->
         if (uri != null) {
@@ -763,8 +953,17 @@ fun AddExpenseDialog(
     )
 
     val parsedAmount = amountText.toDoubleOrNull() ?: 0.0
-    val splitCount = selectedSplitIds.size.coerceAtLeast(1)
-    val perPerson = if (parsedAmount > 0.0) parsedAmount / splitCount else 0.0
+    val amountPaise = TravelFinanceCalculator.toPaise(parsedAmount)
+    val parsedSplitInputs = remember(splitInputStrings, selectedSplitIds) {
+        selectedSplitIds.associateWith { uid -> splitInputStrings[uid]?.toDoubleOrNull() ?: 0.0 }
+    }
+    val liveSplitResult = remember(amountPaise, selectedSplitIds, selectedSplitType, parsedSplitInputs) {
+        if (amountPaise > 0L && selectedSplitIds.isNotEmpty()) {
+            TravelFinanceCalculator.computeSplitPaise(amountPaise, selectedSplitIds, selectedSplitType, parsedSplitInputs)
+        } else {
+            null
+        }
+    }
     val isLocked = isSubmitting || isProcessingReceipt
 
     AlertDialog(
@@ -776,7 +975,7 @@ fun AddExpenseDialog(
         containerColor = CardBackground,
         title = {
             Text(
-                text = "Add Shared Expense (₹)",
+                text = if (isEditing) "Edit Pending Expense (₹)" else "Add Shared Expense (₹)",
                 style = MaterialTheme.typography.titleLarge.copy(color = MainText)
             )
         },
@@ -806,103 +1005,110 @@ fun AddExpenseDialog(
                     testTag = "expense_amount_input"
                 )
 
-                // Zero-permission Receipt Attachment
-                Text(
-                    text = "Receipt / Bill (Optional • JPG, PNG, PDF ≤ 5 MB)",
-                    style = MaterialTheme.typography.labelLarge.copy(color = MainText)
-                )
-                if (isProcessingReceipt) {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = PrimaryIndigoSoft,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                // Zero-permission Receipt Attachment (only when adding a new expense)
+                if (!isEditing) {
+                    Text(
+                        text = "Receipt / Bill (Optional • JPG, PNG, PDF ≤ 5 MB)",
+                        style = MaterialTheme.typography.labelLarge.copy(color = MainText)
+                    )
+                    if (isProcessingReceipt) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = PrimaryIndigoSoft,
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp,
-                                color = PrimaryIndigo
-                            )
-                            Text(
-                                text = "Reading and compressing receipt...",
-                                style = MaterialTheme.typography.labelMedium.copy(
-                                    color = PrimaryIndigo,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            )
-                        }
-                    }
-                } else if (receiptDraft != null) {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = PrimaryIndigoSoft,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = receiptDraft!!.fileName,
-                                    style = MaterialTheme.typography.labelMedium.copy(
-                                        color = MainText,
-                                        fontWeight = FontWeight.SemiBold
-                                    ),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = Formatters.formatFileSize(receiptDraft!!.sizeBytes),
-                                    style = MaterialTheme.typography.labelSmall.copy(color = PrimaryIndigo)
-                                )
-                            }
-                            IconButton(
-                                onClick = { if (!isLocked) receiptDraft = null },
-                                enabled = !isLocked
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.Close,
-                                    contentDescription = "Remove attached receipt",
-                                    tint = SecondaryText,
-                                    modifier = Modifier.size(20.dp)
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = PrimaryIndigo
+                                )
+                                Text(
+                                    text = "Reading and compressing receipt...",
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        color = PrimaryIndigo,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
                                 )
                             }
                         }
+                    } else if (receiptDraft != null) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = PrimaryIndigoSoft,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = receiptDraft!!.fileName,
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            color = MainText,
+                                            fontWeight = FontWeight.SemiBold
+                                        ),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = Formatters.formatFileSize(receiptDraft!!.sizeBytes),
+                                        style = MaterialTheme.typography.labelSmall.copy(color = PrimaryIndigo)
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { if (!isLocked) receiptDraft = null },
+                                    enabled = !isLocked
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Close,
+                                        contentDescription = "Remove attached receipt",
+                                        tint = SecondaryText,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            SecondaryButton(
+                                text = "Photo",
+                                icon = Icons.Outlined.Image,
+                                enabled = !isLocked,
+                                onClick = {
+                                    photoPicker.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                    )
+                                },
+                                modifier = Modifier.weight(1f),
+                                testTag = "pick_receipt_photo_btn"
+                            )
+                            SecondaryButton(
+                                text = "PDF / File",
+                                icon = Icons.Outlined.AttachFile,
+                                enabled = !isLocked,
+                                onClick = {
+                                    docPicker.launch(arrayOf("image/jpeg", "image/png", "application/pdf"))
+                                },
+                                modifier = Modifier.weight(1f),
+                                testTag = "pick_receipt_doc_btn"
+                            )
+                        }
                     }
-                } else {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        SecondaryButton(
-                            text = "Photo",
-                            icon = Icons.Outlined.Image,
-                            enabled = !isLocked,
-                            onClick = {
-                                photoPicker.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                )
-                            },
-                            modifier = Modifier.weight(1f),
-                            testTag = "pick_receipt_photo_btn"
-                        )
-                        SecondaryButton(
-                            text = "PDF / File",
-                            icon = Icons.Outlined.AttachFile,
-                            enabled = !isLocked,
-                            onClick = {
-                                docPicker.launch(arrayOf("image/jpeg", "image/png", "application/pdf"))
-                            },
-                            modifier = Modifier.weight(1f),
-                            testTag = "pick_receipt_doc_btn"
-                        )
-                    }
+                } else if (existingExpense?.hasReceipt == true) {
+                    Text(
+                        text = "Existing receipt (${existingExpense.receiptFileName.orEmpty().ifBlank { "attached" }}) will be kept. Manage it from the card.",
+                        style = MaterialTheme.typography.labelSmall.copy(color = SecondaryText)
+                    )
                 }
 
                 Text(
@@ -943,9 +1149,37 @@ fun AddExpenseDialog(
                     }
 
                     Text(
-                        text = "Split Equally Among (${selectedSplitIds.size} selected)",
+                        text = "Split Method",
                         style = MaterialTheme.typography.labelLarge.copy(color = MainText)
                     )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        SplitType.entries.forEach { type ->
+                            FilterChip(
+                                selected = selectedSplitType == type,
+                                onClick = {
+                                    splitTypeName = type.name
+                                    errorText = null
+                                },
+                                label = { Text(type.label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = PrimaryIndigoSoft,
+                                    selectedLabelColor = PrimaryIndigo
+                                ),
+                                modifier = Modifier.testTag("split_type_${type.apiValue}")
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "Split Among (${selectedSplitIds.size} selected)",
+                        style = MaterialTheme.typography.labelLarge.copy(color = MainText)
+                    )
+                    val inputHintLabel = when (selectedSplitType) {
+                        SplitType.EXACT -> "₹"
+                        SplitType.PERCENTAGE -> "%"
+                        SplitType.SHARES -> "shares"
+                        SplitType.EQUAL -> ""
+                    }
                     members.forEach { member ->
                         val checked = member.userId in selectedSplitIds
                         val toggle: (Boolean) -> Unit = { isChecked ->
@@ -956,39 +1190,84 @@ fun AddExpenseDialog(
                                 updated.remove(member.userId)
                             }
                             selectedSplitCsv = updated.joinToString(",")
+                            errorText = null
                         }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable { toggle(!checked) },
-                            verticalAlignment = Alignment.CenterVertically
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Checkbox(
-                                checked = checked,
-                                onCheckedChange = toggle,
-                                colors = CheckboxDefaults.colors(checkedColor = PrimaryIndigo)
-                            )
-                            Text(
-                                text = member.name,
-                                style = MaterialTheme.typography.bodyMedium.copy(color = MainText)
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Checkbox(
+                                    checked = checked,
+                                    onCheckedChange = toggle,
+                                    colors = CheckboxDefaults.colors(checkedColor = PrimaryIndigo)
+                                )
+                                Text(
+                                    text = member.name,
+                                    style = MaterialTheme.typography.bodyMedium.copy(color = MainText),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (checked && selectedSplitType != SplitType.EQUAL) {
+                                TravelTextField(
+                                    value = splitInputStrings[member.userId].orEmpty(),
+                                    onValueChange = { setSplitInput(member.userId, it); errorText = null },
+                                    label = inputHintLabel,
+                                    placeholder = if (selectedSplitType == SplitType.SHARES) "1" else "0",
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                    modifier = Modifier.width(104.dp),
+                                    testTag = "split_input_${member.userId}"
+                                )
+                            }
                         }
                     }
 
-                    if (perPerson > 0.0) {
+                    if (liveSplitResult != null) {
+                        val isOk = liveSplitResult.isSuccess
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(PrimaryIndigoSoft, RoundedCornerShape(10.dp))
+                                .background(
+                                    if (isOk) PrimaryIndigoSoft else DangerRed.copy(alpha = 0.1f),
+                                    RoundedCornerShape(10.dp)
+                                )
                                 .padding(10.dp)
                         ) {
-                            Text(
-                                text = "Equal split: ${Formatters.formatCurrency(perPerson)} per person",
-                                style = MaterialTheme.typography.labelMedium.copy(
-                                    color = PrimaryIndigo,
-                                    fontWeight = FontWeight.SemiBold
+                            if (isOk) {
+                                val sharesMap = liveSplitResult.getOrThrow()
+                                val text = if (selectedSplitType == SplitType.EQUAL) {
+                                    val firstP = sharesMap.values.firstOrNull() ?: 0L
+                                    "Equal split: ~${Formatters.formatCurrency(TravelFinanceCalculator.fromPaise(firstP))} each (exact sum ${Formatters.formatCurrency(TravelFinanceCalculator.fromPaise(sharesMap.values.sum()))})"
+                                } else {
+                                    val detail = sharesMap.entries.joinToString(" • ") { (uid, p) ->
+                                        val nm = members.firstOrNull { it.userId == uid }?.name?.substringBefore(" ") ?: "Member"
+                                        "$nm: ${Formatters.formatCurrency(TravelFinanceCalculator.fromPaise(p))}"
+                                    }
+                                    "Exact total matches (${Formatters.formatCurrency(TravelFinanceCalculator.fromPaise(sharesMap.values.sum()))}): $detail"
+                                }
+                                Text(
+                                    text = text,
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        color = SuccessGreen,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
                                 )
-                            )
+                            } else {
+                                Text(
+                                    text = liveSplitResult.exceptionOrNull()?.message ?: "Check split values.",
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        color = DangerRed,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                )
+                            }
                         }
                     }
                 }
@@ -996,23 +1275,38 @@ fun AddExpenseDialog(
         },
         confirmButton = {
             PrimaryButton(
-                text = "Submit",
+                text = if (isEditing) "Save Changes" else "Submit",
                 isLoading = isSubmitting,
                 enabled = !isLocked,
                 onClick = {
                     val splitList = if (members.isEmpty()) listOf(selectedPayerId.ifBlank { "self" }) else selectedSplitIds
+                    val amt = amountText.toDoubleOrNull() ?: 0.0
+                    val inputs = if (selectedSplitType == SplitType.EQUAL) emptyMap() else splitList.associateWith { uid ->
+                        splitInputStrings[uid]?.toDoubleOrNull() ?: 0.0
+                    }
+                    val splitValidation = if (amt > 0.0 && splitList.isNotEmpty()) {
+                        TravelFinanceCalculator.computeSplitPaise(
+                            amountPaise = TravelFinanceCalculator.toPaise(amt),
+                            participants = splitList,
+                            splitType = selectedSplitType,
+                            inputs = inputs
+                        )
+                    } else null
                     when {
                         description.isBlank() -> errorText = "Enter an expense description."
                         !ValidationUtils.isValidAmount(amountText) -> errorText = "Enter a valid ₹ amount greater than 0."
                         splitList.isEmpty() -> errorText = "Select at least one member to split this expense."
+                        splitValidation?.isFailure == true -> errorText = splitValidation.exceptionOrNull()?.message ?: "Check split values."
                         else -> {
                             errorText = null
                             onSubmit(
                                 description,
-                                amountText.toDouble(),
+                                amt,
                                 selectedCategory,
                                 selectedPayerId,
                                 splitList,
+                                selectedSplitType,
+                                inputs,
                                 receiptDraft,
                                 onDismiss,
                                 { err -> errorText = err }

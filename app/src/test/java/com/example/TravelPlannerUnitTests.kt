@@ -29,6 +29,7 @@ import com.example.data.models.PollOption
 import com.example.data.models.PollResultsVisibility
 import com.example.data.models.ReceiptAttachmentDraft
 import com.example.data.models.Settlement
+import com.example.data.models.SplitType
 import com.example.data.models.StartMovementRequest
 import com.example.data.models.SyncStatusMetadata
 import com.example.data.models.TaskPriority
@@ -775,6 +776,145 @@ class TravelPlannerUnitTests {
         )
     }
 
+    @Test
+    fun computeSplitPaise_handlesEqualExactPercentageAndSharesExactly() {
+        val equal = TravelFinanceCalculator.computeSplitPaise(10000L, listOf("u1", "u2", "u3"), SplitType.EQUAL).getOrThrow()
+        assertEquals(3334L, equal["u1"])
+        assertEquals(3333L, equal["u2"])
+        assertEquals(3333L, equal["u3"])
+        assertEquals(10000L, equal.values.sum())
+
+        val exactOk = TravelFinanceCalculator.computeSplitPaise(
+            10000L,
+            listOf("u1", "u2", "u3"),
+            SplitType.EXACT,
+            mapOf("u1" to 40.0, "u2" to 35.50, "u3" to 24.50)
+        ).getOrThrow()
+        assertEquals(4000L, exactOk["u1"])
+        assertEquals(3550L, exactOk["u2"])
+        assertEquals(2450L, exactOk["u3"])
+        assertEquals(10000L, exactOk.values.sum())
+
+        val exactMismatch = TravelFinanceCalculator.computeSplitPaise(
+            10000L,
+            listOf("u1", "u2"),
+            SplitType.EXACT,
+            mapOf("u1" to 40.0, "u2" to 59.99)
+        )
+        assertTrue(exactMismatch.isFailure)
+
+        val exactNegative = TravelFinanceCalculator.computeSplitPaise(
+            10000L,
+            listOf("u1", "u2"),
+            SplitType.EXACT,
+            mapOf("u1" to -10.0, "u2" to 110.0)
+        )
+        assertTrue(exactNegative.isFailure)
+
+        val pct = TravelFinanceCalculator.computeSplitPaise(
+            10001L,
+            listOf("u1", "u2", "u3"),
+            SplitType.PERCENTAGE,
+            mapOf("u1" to 10.0, "u2" to 20.0, "u3" to 70.0)
+        ).getOrThrow()
+        assertEquals(10001L, pct.values.sum())
+        assertEquals(1000L, pct["u1"])
+        assertEquals(2000L, pct["u2"])
+        assertEquals(7001L, pct["u3"])
+
+        val pctThirds = TravelFinanceCalculator.computeSplitPaise(
+            10000L,
+            listOf("u1", "u2", "u3"),
+            SplitType.PERCENTAGE,
+            mapOf("u1" to 33.33, "u2" to 33.33, "u3" to 33.34)
+        ).getOrThrow()
+        assertEquals(10000L, pctThirds.values.sum())
+
+        val pctBadSum = TravelFinanceCalculator.computeSplitPaise(
+            10000L,
+            listOf("u1", "u2"),
+            SplitType.PERCENTAGE,
+            mapOf("u1" to 40.0, "u2" to 50.0)
+        )
+        assertTrue(pctBadSum.isFailure)
+
+        val shares = TravelFinanceCalculator.computeSplitPaise(
+            10000L,
+            listOf("u1", "u2", "u3"),
+            SplitType.SHARES,
+            mapOf("u1" to 1.0, "u2" to 2.0, "u3" to 3.0)
+        ).getOrThrow()
+        assertEquals(1667L, shares["u1"])
+        assertEquals(3333L, shares["u2"])
+        assertEquals(5000L, shares["u3"])
+        assertEquals(10000L, shares.values.sum())
+
+        val zeroShares = TravelFinanceCalculator.computeSplitPaise(
+            10000L,
+            listOf("u1", "u2"),
+            SplitType.SHARES,
+            mapOf("u1" to 0.0, "u2" to 0.0)
+        )
+        assertTrue(zeroShares.isFailure)
+    }
+
+    @Test
+    fun financeCalculator_mixesUnequalAndLegacyExpensesWithZeroSumBalances() {
+        val members = listOf(
+            GroupMember(userId = "u1", name = "Aarav", role = "admin"),
+            GroupMember(userId = "u2", name = "Diya", role = "member"),
+            GroupMember(userId = "u3", name = "Kabir", role = "member")
+        )
+        val expenses = listOf(
+            // Legacy expense without splitType / splitShares
+            Expense(
+                id = "legacy",
+                amount = 100.0,
+                paidById = "u1",
+                splitBetween = listOf("u1", "u2", "u3"),
+                status = "approved"
+            ),
+            // Exact unequal split
+            Expense(
+                id = "exact",
+                amount = 200.0,
+                paidById = "u2",
+                splitBetween = listOf("u1", "u2", "u3"),
+                splitType = "exact",
+                splitShares = mapOf("u1" to 120.0, "u2" to 50.0, "u3" to 30.0),
+                status = "approved"
+            ),
+            // Share split (1:2 on 90.00 -> 30.00 / 60.00)
+            Expense(
+                id = "shares",
+                amount = 90.0,
+                paidById = "u3",
+                splitBetween = listOf("u1", "u3"),
+                splitType = "shares",
+                splitShares = mapOf("u1" to 30.0, "u3" to 60.0),
+                status = "approved"
+            )
+        )
+        val balances = TravelFinanceCalculator.computeBalances(members, expenses, emptyList())
+        assertEquals(0L, balances.sumOf { TravelFinanceCalculator.toPaise(it.netBalance) })
+
+        val u1 = balances.first { it.userId == "u1" }
+        val u2 = balances.first { it.userId == "u2" }
+        val u3 = balances.first { it.userId == "u3" }
+        assertEquals(18334L, TravelFinanceCalculator.toPaise(u1.totalShare))
+        assertEquals(8333L, TravelFinanceCalculator.toPaise(u2.totalShare))
+        assertEquals(12333L, TravelFinanceCalculator.toPaise(u3.totalShare))
+
+        val budgetSummary = TravelFinanceCalculator.computeBudgetSummary(
+            TripBudget(groupId = "g1", totalBudget = 500.0, memberLimits = mapOf("u1" to 200.0, "u2" to 100.0, "u3" to 100.0)),
+            members,
+            expenses
+        )
+        assertEquals(39000L, TravelFinanceCalculator.toPaise(budgetSummary.totalApprovedSpent))
+        assertEquals(12333L, TravelFinanceCalculator.toPaise(budgetSummary.memberStatuses.first { it.userId == "u3" }.approvedSpent))
+        assertEquals(BudgetAlertLevel.EXCEEDED, budgetSummary.memberStatuses.first { it.userId == "u3" }.alertLevel)
+    }
+
     private class FakeTravelRepository(
         private val group: TravelGroup,
         private val expenses: List<Expense> = emptyList(),
@@ -806,13 +946,16 @@ class TravelPlannerUnitTests {
         override suspend fun resetInviteCode(groupId: String): Result<String> = Result.success("NEW1234")
         override suspend fun updateMemberRole(groupId: String, targetUserId: String, newRole: GroupRole): Result<Unit> = Result.success(Unit)
         override suspend fun removeMember(groupId: String, targetUserId: String): Result<Unit> = Result.success(Unit)
+        override suspend fun leaveGroup(groupId: String): Result<Unit> = Result.success(Unit)
+        override suspend fun transferOwnership(groupId: String, newAdminUid: String): Result<Unit> = Result.success(Unit)
+        override suspend fun deleteGroup(groupId: String, confirmName: String): Result<Unit> = Result.success(Unit)
         override suspend fun setAutoApproveExpenses(groupId: String, enabled: Boolean): Result<Unit> = Result.success(Unit)
         override suspend fun setTripCompleted(groupId: String, completed: Boolean): Result<Unit> = Result.success(Unit)
         override fun observeGroupExpenses(groupId: String): Flow<List<Expense>> = flowOf(expenses)
         override fun observeGroupSettlements(groupId: String): Flow<List<Settlement>> = flowOf(settlements)
         override fun observeGroupItinerary(groupId: String): Flow<List<ItineraryItem>> = flowOf(itineraryItems)
         override fun observeGroupMovements(groupId: String): Flow<List<MovementRecord>> = flowOf(movements)
-        override fun observeGroupChatMessages(groupId: String): Flow<List<ChatMessage>> = flowOf(emptyList())
+        override fun observeGroupChatMessages(groupId: String, limit: Long): Flow<List<ChatMessage>> = flowOf(emptyList())
         override fun observeGroupPolls(groupId: String): Flow<List<Poll>> = flowOf(polls)
         override fun observeGroupActivities(groupId: String): Flow<List<ActivityLog>> = flowOf(emptyList())
         override fun observeGroupBudget(groupId: String): Flow<TripBudget?> = flowOf(null)
@@ -821,6 +964,8 @@ class TravelPlannerUnitTests {
         override fun observeGroupEmergencyContacts(groupId: String): Flow<List<EmergencyContact>> = flowOf(emptyList())
         override fun observeExpenseComments(groupId: String, expenseId: String): Flow<List<ExpenseComment>> = flowOf(emptyList())
         override suspend fun addExpense(groupId: String, request: CreateExpenseRequest): Result<Expense> = Result.success(Expense())
+        override suspend fun updateExpense(groupId: String, expenseId: String, request: CreateExpenseRequest): Result<Expense> = Result.success(Expense(id = expenseId))
+        override suspend fun deleteExpense(groupId: String, expenseId: String, receiptId: String?): Result<Unit> = Result.success(Unit)
         override suspend fun approveExpense(groupId: String, expenseId: String): Result<Unit> {
             onApproveExpenseCalled()
             return Result.success(Unit)
@@ -854,6 +999,7 @@ class TravelPlannerUnitTests {
             onUpdateItineraryCalled(itemId, request.status)
             return Result.success(Unit)
         }
+        override suspend fun deleteItineraryItem(groupId: String, itemId: String): Result<Unit> = Result.success(Unit)
         override suspend fun reorderItinerary(groupId: String, dayNumber: Int, orderedItemIds: List<String>): Result<Unit> = Result.success(Unit)
         override suspend fun importItineraryItems(groupId: String, items: List<CreateItineraryItemRequest>, replaceExisting: Boolean, sourceFileName: String): Result<Int> = Result.success(items.size)
         override suspend fun createAnnouncement(groupId: String, title: String, description: String, priority: AnnouncementPriority, pinned: Boolean): Result<Unit> = Result.success(Unit)

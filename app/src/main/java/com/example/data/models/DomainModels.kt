@@ -62,6 +62,21 @@ enum class ExpenseStatus(val apiValue: String, val label: String) {
     }
 }
 
+enum class SplitType(val apiValue: String, val label: String) {
+    EQUAL("equal", "Equal"),
+    EXACT("exact", "Exact (₹)"),
+    PERCENTAGE("percentage", "Percent (%)"),
+    SHARES("shares", "Shares");
+
+    companion object {
+        fun fromApi(raw: String?): SplitType {
+            return entries.firstOrNull {
+                it.apiValue.equals(raw?.trim(), ignoreCase = true)
+            } ?: EQUAL
+        }
+    }
+}
+
 enum class ItineraryItemType(val apiValue: String, val label: String) {
     PLACE("place", "Visiting Place"),
     BREAKFAST("breakfast", "Breakfast / Tiffin"),
@@ -260,6 +275,9 @@ data class Expense(
     val paidById: String = "",
     val paidByName: String = "",
     val splitBetween: List<String> = emptyList(),
+    val splitType: String = SplitType.EQUAL.apiValue,
+    val splitShares: Map<String, Double> = emptyMap(),
+    val splitInputs: Map<String, Double> = emptyMap(),
     val perPersonShare: Double = 0.0,
     val status: String = "pending",
     val rejectionReason: String? = null,
@@ -272,6 +290,7 @@ data class Expense(
 ) {
     val parsedCategory: ExpenseCategory get() = ExpenseCategory.fromApi(category)
     val parsedStatus: ExpenseStatus get() = ExpenseStatus.fromApi(status)
+    val parsedSplitType: SplitType get() = SplitType.fromApi(splitType)
     val hasReceipt: Boolean get() = !receiptId.isNullOrBlank()
 }
 
@@ -323,7 +342,9 @@ data class CreateExpenseRequest(
     val paidById: String,
     val splitBetween: List<String>,
     val currency: String = Formatters.DEFAULT_CURRENCY_CODE,
-    val receiptDraft: ReceiptAttachmentDraft? = null
+    val receiptDraft: ReceiptAttachmentDraft? = null,
+    val splitType: SplitType = SplitType.EQUAL,
+    val splitInputs: Map<String, Double> = emptyMap()
 )
 
 // --- Trip Budget Models ---
@@ -438,6 +459,8 @@ data class CreateItineraryItemRequest(
 )
 
 data class UpdateItineraryItemRequest(
+    val dayNumber: Int? = null,
+    val order: Int? = null,
     val title: String? = null,
     val description: String? = null,
     val location: String? = null,
