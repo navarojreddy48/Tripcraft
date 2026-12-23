@@ -57,6 +57,7 @@ import com.example.data.models.GroupRole
 import com.example.data.models.TravelGroup
 import com.example.data.models.UserProfile
 import com.example.ui.components.BadgeTone
+import com.example.data.remote.GeocodedLocation
 import com.example.ui.components.EmptyStateCard
 import com.example.ui.components.ErrorBanner
 import com.example.ui.components.MetricSummaryTile
@@ -87,13 +88,16 @@ fun DashboardScreen(
     user: UserProfile?,
     uiState: DashboardUiState,
     onRefresh: () -> Unit,
-    onCreateGroup: (String, String, String, String, String) -> Unit,
+    onCreateGroup: (String, String, String, String, String, Double?, Double?) -> Unit,
     onJoinGroup: (String) -> Unit,
     onOpenGroup: (String) -> Unit,
     onNavigateToGroups: () -> Unit,
     onNavigateToExpenses: () -> Unit,
     onNavigateToItinerary: () -> Unit,
     onNavigateToNotifications: () -> Unit,
+    onSearchPlaces: (String, (Result<List<GeocodedLocation>>) -> Unit) -> Unit = { _, cb ->
+        cb(Result.failure(IllegalStateException("Place search unavailable.")))
+    },
     onImportFromPdf: () -> Unit = {},
     onClearFeedback: () -> Unit = {}
 ) {
@@ -368,9 +372,10 @@ fun DashboardScreen(
     if (showCreateDialog) {
         CreateGroupDialog(
             isSubmitting = uiState.isSubmittingAction,
+            onSearchPlaces = onSearchPlaces,
             onDismiss = { showCreateDialog = false },
-            onCreate = { name, destination, start, end, desc ->
-                onCreateGroup(name, destination, start, end, desc)
+            onCreate = { name, destination, start, end, desc, lat, lon ->
+                onCreateGroup(name, destination, start, end, desc, lat, lon)
                 showCreateDialog = false
             },
             onImportFromPdf = {

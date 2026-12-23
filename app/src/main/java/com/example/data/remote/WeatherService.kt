@@ -1,69 +1,212 @@
 package com.example.data.remote
 
+import android.content.Context
+import android.location.Address
+import android.location.Geocoder
+import android.os.Build
 import com.example.data.models.DailyForecast
 import com.example.data.models.DestinationWeather
+import com.example.utils.TravelFinanceCalculator
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.Locale
+import kotlin.coroutines.resume
 import kotlin.math.roundToInt
 
 data class GeocodedLocation(
     val displayName: String,
     val latitude: Double,
-    val longitude: Double
-)
+    val longitude: Double,
+    val name: String = displayName,
+    val state: String = "",
+    val country: String = ""
+) {
+    val subtitle: String
+        get() = listOf(state, country).filter { it.isNotBlank() }.distinct().joinToString(", ")
+}
 
 /**
- * Real live weather and geocoding client powered by Open-Meteo (free HTTPS API, no API key required).
- * Never returns fabricated/mock weather values — surfaces honest errors when offline or unavailable.
+ * Place lookup (Android Geocoder first, up to 5 results, falling back to Open-Meteo count=10)
+ * and live weather forecast client powered by Open-Meteo (free HTTPS API, no API key required).
+ * Never returns fabricated/mock values — surfaces honest errors when offline or unavailable.
  */
-class WeatherService {
+open class WeatherService(
+    private val appContext: Context? = null
+) {
 
-    suspend fun geocodePlace(query: String): Result<GeocodedLocation> = withContext(Dispatchers.IO) {
+    open suspend fun searchPlaces(
+        query: String,
+        biasLatitude: Double? = null,
+        biasLongitude: Double? = null
+    ): Result<List<GeocodedLocation>> = withContext(Dispatchers.IO) {
         runCatching {
             val cleaned = query.trim()
             require(cleaned.isNotBlank()) { "Enter a destination or place name to search." }
-            // Try full query first, then fall back to first comma-separated segment (e.g. "Goa, India" -> "Goa")
-            val candidates = listOfNotNull(
-                cleaned,
-                cleaned.substringBefore(',').trim().takeIf { it != cleaned && it.isNotBlank() }
-            )
-            for (candidate in candidates) {
-                val encoded = URLEncoder.encode(candidate, "UTF-8")
-                val url = "https://geocoding-api.open-meteo.com/v1/search?name=$encoded&count=1&language=en&format=json"
-                val json = JSONObject(fetchUrl(url))
-                val results = json.optJSONArray("results")
-                if (results != null && results.length() > 0) {
-                    val first = results.getJSONObject(0)
-                    val name = first.optString("name", candidate)
-                    val admin1 = first.optString("admin1", "")
-                    val country = first.optString("country", "")
-                    val label = listOf(name, admin1, country).filter { it.isNotBlank() }.distinct().joinToString(", ")
-                    return@runCatching GeocodedLocation(
-                        displayName = label.ifBlank { candidate },
-                        latitude = first.getDouble("latitude"),
-                        longitude = first.getDouble("longitude")
+
+            // 1. Try Android platform Geocoder first (up to 5 results, off the main thread)
+            val platformResults = lookupWithAndroidGeocoder(cleaned)
+
+            // 2. Fall back to Open-Meteo Geocoding with count=10 when Geocoder is unavailable or empty
+            val rawResults = if (platformResults.isNotEmpty()) {
+                platformResults
+            } else {
+                lookupWithOpenMeteo(cleaned)
+            }
+
+            if (rawResults.isEmpty()) {
+                throw IllegalStateException("No matching places found for \"$cleaned\". Try adding state or country.")
+            }
+
+            val deduped = rawResults.distinctBy { loc ->
+                val keyName = loc.name.trim().lowercase(Locale.US)
+                val keyState = loc.state.trim().lowercase(Locale.US)
+                val keyCountry = loc.country.trim().lowercase(Locale.US)
+                val latKey = (loc.latitude * 100).roundToInt()
+                val lonKey = (loc.longitude * 100).roundToInt()
+                "$keyName|$keyState|$keyCountry|$latKey|$lonKey"
+            }
+
+            if (biasLatitude != null && biasLongitude != null &&
+                biasLatitude in -90.0..90.0 && biasLongitude in -180.0..180.0
+            ) {
+                deduped.sortedBy { loc ->
+                    TravelFinanceCalculator.haversineDistanceKm(
+                        biasLatitude, biasLongitude, loc.latitude, loc.longitude
                     )
                 }
+            } else {
+                deduped
             }
-            throw IllegalStateException("Could not find coordinates for \"$cleaned\". Try entering a city name or coordinates manually.")
         }
     }
 
-    suspend fun fetchDestinationWeather(
+    private suspend fun lookupWithAndroidGeocoder(query: String): List<GeocodedLocation> {
+        val ctx = appContext ?: return emptyList()
+        if (!runCatching { Geocoder.isPresent() }.getOrDefault(false)) return emptyList()
+
+        val geocoder = runCatching { Geocoder(ctx, Locale.US) }.getOrNull() ?: return emptyList()
+        val addresses: List<Address> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            withTimeoutOrNull(6_000L) {
+                suspendCancellableCoroutine { cont ->
+                    runCatching {
+                        geocoder.getFromLocationName(
+                            query,
+                            5,
+                            object : Geocoder.GeocodeListener {
+                                override fun onGeocode(results: MutableList<Address>) {
+                                    if (cont.isActive) cont.resume(results.toList())
+                                }
+
+                                override fun onError(errorMessage: String?) {
+                                    if (cont.isActive) cont.resume(emptyList())
+                                }
+                            }
+                        )
+                    }.onFailure {
+                        if (cont.isActive) cont.resume(emptyList())
+                    }
+                }
+            }.orEmpty()
+        } else {
+            runCatching {
+                @Suppress("DEPRECATION")
+                geocoder.getFromLocationName(query, 5).orEmpty()
+            }.getOrDefault(emptyList())
+        }
+
+        return addresses.mapNotNull { addr ->
+            if (!addr.hasLatitude() || !addr.hasLongitude()) return@mapNotNull null
+            val lat = addr.latitude
+            val lon = addr.longitude
+            if (lat !in -90.0..90.0 || lon !in -180.0..180.0) return@mapNotNull null
+
+            val rawFeature = addr.featureName?.trim().orEmpty()
+            val primaryName = listOfNotNull(
+                rawFeature.takeIf { it.isNotBlank() && !it.all { ch -> ch.isDigit() || ch == '-' || ch == ' ' } },
+                addr.locality?.trim()?.takeIf { it.isNotBlank() },
+                addr.subAdminArea?.trim()?.takeIf { it.isNotBlank() },
+                addr.adminArea?.trim()?.takeIf { it.isNotBlank() },
+                addr.countryName?.trim()?.takeIf { it.isNotBlank() }
+            ).firstOrNull() ?: return@mapNotNull null
+
+            val state = addr.adminArea?.trim().orEmpty()
+            val country = addr.countryName?.trim().orEmpty()
+            val label = listOf(primaryName, state, country)
+                .filter { it.isNotBlank() }
+                .distinctBy { it.lowercase(Locale.US) }
+                .joinToString(", ")
+
+            GeocodedLocation(
+                displayName = label.ifBlank { primaryName },
+                latitude = lat,
+                longitude = lon,
+                name = primaryName,
+                state = state,
+                country = country
+            )
+        }
+    }
+
+    private fun lookupWithOpenMeteo(query: String): List<GeocodedLocation> {
+        val candidates = listOfNotNull(
+            query,
+            query.substringBefore(',').trim().takeIf { it != query && it.isNotBlank() }
+        )
+        for (candidate in candidates) {
+            val encoded = URLEncoder.encode(candidate, "UTF-8")
+            val url = "https://geocoding-api.open-meteo.com/v1/search?name=$encoded&count=10&language=en&format=json"
+            val json = JSONObject(fetchUrl(url))
+            val results = json.optJSONArray("results") ?: continue
+            val mapped = mutableListOf<GeocodedLocation>()
+            for (i in 0 until results.length()) {
+                val item = results.optJSONObject(i) ?: continue
+                val lat = item.optDouble("latitude", Double.NaN)
+                val lon = item.optDouble("longitude", Double.NaN)
+                if (lat.isNaN() || lon.isNaN() || lat !in -90.0..90.0 || lon !in -180.0..180.0) continue
+                val name = item.optString("name", candidate).trim().ifBlank { candidate }
+                val state = item.optString("admin1", "").trim()
+                val country = item.optString("country", "").trim()
+                val label = listOf(name, state, country)
+                    .filter { it.isNotBlank() }
+                    .distinctBy { it.lowercase(Locale.US) }
+                    .joinToString(", ")
+                mapped.add(
+                    GeocodedLocation(
+                        displayName = label.ifBlank { name },
+                        latitude = lat,
+                        longitude = lon,
+                        name = name,
+                        state = state,
+                        country = country
+                    )
+                )
+            }
+            if (mapped.isNotEmpty()) return mapped
+        }
+        return emptyList()
+    }
+
+    open suspend fun fetchDestinationWeather(
         destinationName: String,
         latitude: Double? = null,
         longitude: Double? = null
     ): Result<DestinationWeather> = withContext(Dispatchers.IO) {
         runCatching {
-            val resolved = if (latitude != null && longitude != null) {
-                GeocodedLocation(destinationName.ifBlank { "Destination" }, latitude, longitude)
-            } else {
-                geocodePlace(destinationName).getOrThrow()
+            require(latitude != null && longitude != null && latitude in -90.0..90.0 && longitude in -180.0..180.0) {
+                "Choose a destination location with coordinates to load live weather."
             }
+            val resolved = GeocodedLocation(
+                displayName = destinationName.ifBlank { "Destination" },
+                latitude = latitude,
+                longitude = longitude,
+                name = destinationName.ifBlank { "Destination" }
+            )
 
             val url = "https://api.open-meteo.com/v1/forecast" +
                 "?latitude=${resolved.latitude}&longitude=${resolved.longitude}" +

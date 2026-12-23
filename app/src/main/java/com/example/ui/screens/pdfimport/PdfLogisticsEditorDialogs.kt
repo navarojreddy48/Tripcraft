@@ -37,7 +37,9 @@ import com.example.data.models.ExtractedExpenseEstimate
 import com.example.data.models.ExtractedTransport
 import com.example.ui.components.ErrorBanner
 import com.example.ui.components.PrimaryButton
+import com.example.ui.components.TravelDatePickerField
 import com.example.ui.components.TravelTextField
+import com.example.ui.components.TravelTimePickerField
 import com.example.ui.theme.CardBackground
 import com.example.ui.theme.MainText
 import com.example.ui.theme.PrimaryIndigo
@@ -118,19 +120,18 @@ fun EditTransportDialog(
                     )
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TravelTextField(
-                        value = departureTime,
-                        onValueChange = { departureTime = it },
+                    TravelTimePickerField(
                         label = "Departure",
-                        placeholder = "08:10 AM",
-                        leadingIcon = Icons.Outlined.Schedule,
+                        value = departureTime,
+                        onTimeSelected = { departureTime = it },
+                        placeholder = "Flexible",
                         modifier = Modifier.weight(1f)
                     )
-                    TravelTextField(
-                        value = arrivalTime,
-                        onValueChange = { arrivalTime = it },
+                    TravelTimePickerField(
                         label = "Arrival",
-                        placeholder = "10:45 AM",
+                        value = arrivalTime,
+                        onTimeSelected = { arrivalTime = it },
+                        placeholder = "Flexible",
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -225,19 +226,23 @@ fun EditAccommodationDialog(
                     leadingIcon = Icons.Outlined.LocationOn
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TravelTextField(
-                        value = checkIn,
-                        onValueChange = { checkIn = it },
+                    TravelDatePickerField(
                         label = "Check-In",
-                        placeholder = "YYYY-MM-DD",
-                        leadingIcon = Icons.Outlined.CalendarToday,
+                        value = checkIn,
+                        onDateSelected = { checkIn = it; errorText = null },
+                        placeholder = "Pick date",
+                        allowClear = true,
+                        onClear = { checkIn = ""; errorText = null },
                         modifier = Modifier.weight(1f)
                     )
-                    TravelTextField(
-                        value = checkOut,
-                        onValueChange = { checkOut = it },
+                    TravelDatePickerField(
                         label = "Check-Out",
-                        placeholder = "YYYY-MM-DD",
+                        value = checkOut,
+                        onDateSelected = { checkOut = it; errorText = null },
+                        placeholder = "Pick date",
+                        isError = Formatters.isEndDateBeforeStartDate(checkIn, checkOut),
+                        allowClear = true,
+                        onClear = { checkOut = ""; errorText = null },
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -255,10 +260,12 @@ fun EditAccommodationDialog(
             PrimaryButton(
                 text = "Save Stay",
                 onClick = {
-                    if (name.isBlank()) {
-                        errorText = "Enter an accommodation name."
-                    } else {
-                        onSave(
+                    when {
+                        name.isBlank() -> errorText = "Enter an accommodation name."
+                        Formatters.isEndDateBeforeStartDate(checkIn, checkOut) -> {
+                            errorText = "Check-out date cannot be earlier than check-in date."
+                        }
+                        else -> onSave(
                             (existing ?: ExtractedAccommodation()).copy(
                                 name = name.trim(),
                                 location = location.trim(),

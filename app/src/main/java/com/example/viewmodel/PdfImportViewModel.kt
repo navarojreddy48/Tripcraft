@@ -26,6 +26,7 @@ import com.example.data.remote.WeatherService
 import com.example.utils.Formatters
 import com.example.utils.PdfDocumentReader
 import com.example.utils.PdfPlanParserValidator
+import com.example.utils.TravelFinanceCalculator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -289,15 +290,34 @@ class PdfImportViewModel(
         startDate: String,
         endDate: String,
         estimatedBudgetText: String,
-        recordUndo: Boolean = true
+        recordUndo: Boolean = true,
+        destinationLatitude: Double? = null,
+        destinationLongitude: Double? = null,
+        clearDestinationCoordinates: Boolean = false
     ) {
         updatePlan(recordUndo = recordUndo) { plan ->
             val parsedBudget = estimatedBudgetText.trim().replace(",", "").toDoubleOrNull()
                 ?.takeIf { it > 0.0 }
-                ?.let { com.example.utils.TravelFinanceCalculator.fromPaise(com.example.utils.TravelFinanceCalculator.toPaise(it)) }
+                ?.let { TravelFinanceCalculator.fromPaise(TravelFinanceCalculator.toPaise(it)) }
+            val trimmedDest = destination.trim().ifBlank { null }
+            val destChanged = trimmedDest != plan.destination
+            val newLat = when {
+                clearDestinationCoordinates -> null
+                destinationLatitude != null && destinationLongitude != null -> destinationLatitude
+                destChanged -> null
+                else -> plan.destinationLatitude
+            }
+            val newLon = when {
+                clearDestinationCoordinates -> null
+                destinationLatitude != null && destinationLongitude != null -> destinationLongitude
+                destChanged -> null
+                else -> plan.destinationLongitude
+            }
             plan.copy(
                 tripName = tripName.trim().ifBlank { null },
-                destination = destination.trim().ifBlank { null },
+                destination = trimmedDest,
+                destinationLatitude = newLat,
+                destinationLongitude = newLon,
                 startDate = startDate.trim().ifBlank { null },
                 endDate = endDate.trim().ifBlank { null },
                 estimatedBudget = parsedBudget
@@ -729,18 +749,54 @@ class PdfImportViewModel(
         _uiState.update { it.copy(transferEstimatedBudget = enabled) }
     }
 
-    fun lookupSingleCoordinate(query: String, onResult: (Result<GeocodedLocation>) -> Unit) {
+    fun searchPlacesForPdf(query: String, onResult: (Result<List<GeocodedLocation>>) -> Unit) {
         viewModelScope.launch {
-            val hint = _uiState.value.extractedPlan?.destination.orEmpty()
-            val fullQuery = if (hint.isNotBlank() && !query.contains(hint, ignoreCase = true)) {
-                "$query, $hint"
-            } else query
-            val res = weatherService.geocodePlace(fullQuery)
-            val finalRes = if (res.isFailure && fullQuery != query) {
-                weatherService.geocodePlace(query)
-            } else res
-            onResult(finalRes)
+            val plan = _uiState.value.extractedPlan
+            val destLat = plan?.destinationLatitude
+            val destLon = plan?.destinationLongitude
+            val res = weatherService.searchPlaces(
+                query = query,
+                biasLatitude = destLat,
+                biasLongitude = destLon
+            )
+            onResult(res)
         }
+    }
+
+    private suspend fun resolveDestinationBiasCenter(plan: ExtractedTravelPlan): Pair<Double, Double>? {
+        if (plan.hasDestinationCoordinates) {
+            return plan.destinationLatitude!! to plan.destinationLongitude!!
+        }
+        val destHint = plan.destination?.trim().orEmpty()
+        if (destHint.isBlank()) return null
+        val match = weatherService.searchPlaces(destHint).getOrNull()?.firstOrNull() ?: return null
+        return match.latitude to match.longitude
+    }
+
+    private suspend fun lookupBiasedStopCandidate(
+        rawLoc: String,
+        destHint: String,
+        biasCenter: Pair<Double, Double>?
+    ): Pair<GeocodedLocation?, Boolean> {
+        val query = if (destHint.isNotBlank() && !rawLoc.contains(destHint, ignoreCase = true)) {
+            "$rawLoc, $destHint"
+        } else {
+            rawLoc
+        }
+        val candidates = weatherService.searchPlaces(
+            query = query,
+            biasLatitude = biasCenter?.first,
+            biasLongitude = biasCenter?.second
+        ).getOrNull() ?: if (query != rawLoc) {
+            weatherService.searchPlaces(
+                query = rawLoc,
+                biasLatitude = biasCenter?.first,
+                biasLongitude = biasCenter?.second
+            ).getOrNull()
+        } else null
+
+        val best = candidates?.firstOrNull() ?: return null to false
+        return evaluatePdfStopCandidate(best, biasCenter?.first, biasCenter?.second)
     }
 
     fun resolveSingleActivityCoordinate(dayNumber: Int, activityId: String) {
@@ -752,12 +808,9 @@ class PdfImportViewModel(
 
         viewModelScope.launch {
             _uiState.update { it.copy(geocodingActivityId = activityId, geocodingStatusMessage = null) }
-            val destHint = plan.destination.orEmpty()
-            val query = if (destHint.isNotBlank() && !rawLoc.contains(destHint, ignoreCase = true)) {
-                "$rawLoc, $destHint"
-            } else rawLoc
-            val geo = weatherService.geocodePlace(query).getOrNull()
-                ?: weatherService.geocodePlace(rawLoc).getOrNull()
+            val destHint = plan.destination.orEmpty().trim()
+            val biasCenter = resolveDestinationBiasCenter(plan)
+            val (geo, exceedsLimit) = lookupBiasedStopCandidate(rawLoc, destHint, biasCenter)
 
             if (geo != null) {
                 updatePlan { current ->
@@ -767,7 +820,11 @@ class PdfImportViewModel(
                             else day.copy(
                                 activities = day.activities.map { item ->
                                     if (item.id == activityId) {
-                                        item.copy(latitude = geo.latitude, longitude = geo.longitude)
+                                        item.copy(
+                                            latitude = geo.latitude,
+                                            longitude = geo.longitude,
+                                            needsConfirmation = false
+                                        )
                                     } else item
                                 }
                             )
@@ -780,11 +837,36 @@ class PdfImportViewModel(
                         geocodingStatusMessage = "Pinned \"${act.name}\" at ${geo.displayName}"
                     )
                 }
+            } else if (exceedsLimit) {
+                updatePlan { current ->
+                    current.copy(
+                        days = current.days.map { day ->
+                            if (day.dayNumber != dayNumber) day
+                            else day.copy(
+                                activities = day.activities.map { item ->
+                                    if (item.id == activityId) {
+                                        item.copy(
+                                            latitude = null,
+                                            longitude = null,
+                                            needsConfirmation = true
+                                        )
+                                    } else item
+                                }
+                            )
+                        }
+                    )
+                }
+                _uiState.update {
+                    it.copy(
+                        geocodingActivityId = null,
+                        geocodingStatusMessage = "\"${act.name}\" left unpinned (> ${MAX_PDF_STOP_DISTANCE_KM.toInt()} km from destination) — marked Needs Review."
+                    )
+                }
             } else {
                 _uiState.update {
                     it.copy(
                         geocodingActivityId = null,
-                        geocodingStatusMessage = "Could not auto-locate \"${act.name}\" — tap Edit to enter coordinates manually."
+                        geocodingStatusMessage = "Could not auto-locate \"${act.name}\" — tap Edit to choose a place."
                     )
                 }
             }
@@ -792,19 +874,22 @@ class PdfImportViewModel(
     }
 
     /**
-     * Resolves missing map coordinates for extracted activities using Open-Meteo Geocoding.
-     * Never guesses coordinates: unresolved locations remain null for manual user review.
+     * Resolves missing map coordinates for extracted activities biased toward the trip destination.
+     * Leaves any stop unpinned and marked "needsConfirmation = true" if the best match is > 300 km
+     * from the destination.
      */
     fun resolveLocationsToCoordinates() {
         val plan = _uiState.value.extractedPlan ?: return
         if (_uiState.value.isGeocodingAll) return
         viewModelScope.launch {
             _uiState.update {
-                it.copy(isGeocodingAll = true, geocodingStatusMessage = "Resolving map pins for extracted locations...")
+                it.copy(isGeocodingAll = true, geocodingStatusMessage = "Resolving map pins near trip destination...")
             }
             var resolvedCount = 0
+            var needsReviewCount = 0
             var unresolvedCount = 0
-            val destHint = plan.destination.orEmpty()
+            val destHint = plan.destination.orEmpty().trim()
+            val biasCenter = resolveDestinationBiasCenter(plan)
 
             val updatedDays = plan.days.map { day ->
                 val updatedActivities = day.activities.map { act ->
@@ -814,30 +899,73 @@ class PdfImportViewModel(
                         unresolvedCount++
                         return@map act
                     }
-                    val query = if (destHint.isNotBlank() && !rawLoc.contains(destHint, ignoreCase = true)) {
-                        "$rawLoc, $destHint"
-                    } else rawLoc
-                    val geo = weatherService.geocodePlace(query).getOrNull()
-                        ?: weatherService.geocodePlace(rawLoc).getOrNull()
-                    if (geo != null) {
-                        resolvedCount++
-                        act.copy(latitude = geo.latitude, longitude = geo.longitude)
-                    } else {
-                        unresolvedCount++
-                        act
+                    val (geo, exceedsLimit) = lookupBiasedStopCandidate(rawLoc, destHint, biasCenter)
+                    when {
+                        geo != null -> {
+                            resolvedCount++
+                            act.copy(
+                                latitude = geo.latitude,
+                                longitude = geo.longitude,
+                                needsConfirmation = false
+                            )
+                        }
+                        exceedsLimit -> {
+                            needsReviewCount++
+                            act.copy(
+                                latitude = null,
+                                longitude = null,
+                                needsConfirmation = true
+                            )
+                        }
+                        else -> {
+                            unresolvedCount++
+                            act
+                        }
                     }
                 }
                 day.copy(activities = updatedActivities)
             }
 
             updatePlan { it.copy(days = updatedDays) }
+            val extraParts = buildList {
+                if (needsReviewCount > 0) add("$needsReviewCount marked Needs Review (> ${MAX_PDF_STOP_DISTANCE_KM.toInt()} km away)")
+                if (unresolvedCount > 0) add("$unresolvedCount not auto-located")
+            }
             _uiState.update {
                 it.copy(
                     isGeocodingAll = false,
                     geocodingStatusMessage = "Pinned $resolvedCount location(s) on map" +
-                        if (unresolvedCount > 0) " • $unresolvedCount could not be auto-located (editable manually)" else ""
+                        if (extraParts.isNotEmpty()) " • ${extraParts.joinToString(" • ")}" else ""
                 )
             }
+        }
+    }
+
+    companion object {
+        const val MAX_PDF_STOP_DISTANCE_KM = 300.0
+
+        /**
+         * Returns (acceptedLocation, exceededDistanceLimit). If destination coordinates are known
+         * and the candidate is more than 300 km away, returns (null, true) so the stop stays
+         * unpinned and gets marked needsConfirmation = true.
+         */
+        fun evaluatePdfStopCandidate(
+            candidate: GeocodedLocation,
+            destLatitude: Double?,
+            destLongitude: Double?,
+            maxDistanceKm: Double = MAX_PDF_STOP_DISTANCE_KM
+        ): Pair<GeocodedLocation?, Boolean> {
+            if (destLatitude != null && destLongitude != null &&
+                destLatitude in -90.0..90.0 && destLongitude in -180.0..180.0
+            ) {
+                val distKm = TravelFinanceCalculator.haversineDistanceKm(
+                    destLatitude, destLongitude, candidate.latitude, candidate.longitude
+                )
+                if (distKm > maxDistanceKm) {
+                    return null to true
+                }
+            }
+            return candidate to false
         }
     }
 
@@ -986,7 +1114,9 @@ class PdfImportViewModel(
                                 startDate = start,
                                 endDate = end,
                                 description = descNotes,
-                                currency = Formatters.DEFAULT_CURRENCY_CODE
+                                currency = Formatters.DEFAULT_CURRENCY_CODE,
+                                destinationLatitude = plan.destinationLatitude,
+                                destinationLongitude = plan.destinationLongitude
                             )
                         ).getOrThrow()
                     }

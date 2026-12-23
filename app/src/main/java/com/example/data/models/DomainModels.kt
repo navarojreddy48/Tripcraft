@@ -185,6 +185,8 @@ data class TravelGroup(
     val id: String = "",
     val name: String = "",
     val destination: String = "",
+    val destinationLatitude: Double? = null,
+    val destinationLongitude: Double? = null,
     val description: String = "",
     val startDate: String = "",
     val endDate: String = "",
@@ -204,6 +206,9 @@ data class TravelGroup(
     val completedAt: String? = null
 ) {
     val parsedUserRole: GroupRole get() = GroupRole.fromApi(currentUserRole)
+    val hasDestinationCoordinates: Boolean
+        get() = destinationLatitude != null && destinationLongitude != null &&
+            destinationLatitude in -90.0..90.0 && destinationLongitude in -180.0..180.0
     val isCompleted: Boolean
         get() = status.equals("completed", ignoreCase = true) ||
             (!reopened && !status.equals("active_override", ignoreCase = true) && Formatters.isDatePastToday(endDate))
@@ -226,7 +231,20 @@ data class CreateGroupRequest(
     val startDate: String,
     val endDate: String,
     val description: String = "",
-    val currency: String = Formatters.DEFAULT_CURRENCY_CODE
+    val currency: String = Formatters.DEFAULT_CURRENCY_CODE,
+    val destinationLatitude: Double? = null,
+    val destinationLongitude: Double? = null
+)
+
+data class UpdateGroupRequest(
+    val name: String? = null,
+    val destination: String? = null,
+    val destinationLatitude: Double? = null,
+    val destinationLongitude: Double? = null,
+    val clearDestinationCoordinates: Boolean = false,
+    val startDate: String? = null,
+    val endDate: String? = null,
+    val description: String? = null
 )
 
 // --- Expense, Receipt & Comment Models ---

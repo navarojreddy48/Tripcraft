@@ -29,6 +29,7 @@ import com.example.data.models.TaskPriority
 import com.example.data.models.TaskStatus
 import com.example.data.models.TravelGroup
 import com.example.data.models.TripBudget
+import com.example.data.models.UpdateGroupRequest
 import com.example.data.models.UpdateItineraryItemRequest
 import com.example.data.models.UserProfile
 import com.example.utils.Formatters
@@ -405,7 +406,13 @@ class FirebaseTravelRepository(
             val safeDesc = request.description.trim().take(500)
             val safeStart = request.startDate.trim().take(32)
             val safeEnd = request.endDate.trim().take(32)
-            val groupData = mapOf(
+            if (Formatters.isEndDateBeforeStartDate(safeStart, safeEnd)) {
+                return Result.failure(IllegalArgumentException("End date cannot be earlier than start date."))
+            }
+            val validLat = request.destinationLatitude?.takeIf { it in -90.0..90.0 }
+            val validLon = request.destinationLongitude?.takeIf { it in -180.0..180.0 }
+            val hasCoords = validLat != null && validLon != null
+            val groupData = mutableMapOf<String, Any?>(
                 "name" to safeName,
                 "destination" to safeDest,
                 "description" to safeDesc,
@@ -422,7 +429,12 @@ class FirebaseTravelRepository(
                 "pendingApprovalsCount" to 0,
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
-            )
+            ).apply {
+                if (hasCoords) {
+                    put("destinationLatitude", validLat)
+                    put("destinationLongitude", validLon)
+                }
+            }
             val inviteCodeData = mapOf(
                 "groupId" to groupId,
                 "adminUid" to uid,
@@ -459,6 +471,8 @@ class FirebaseTravelRepository(
                     id = groupId,
                     name = request.name.trim(),
                     destination = request.destination.trim(),
+                    destinationLatitude = validLat.takeIf { hasCoords },
+                    destinationLongitude = validLon.takeIf { hasCoords },
                     description = request.description.trim(),
                     startDate = request.startDate.trim(),
                     endDate = request.endDate.trim(),
@@ -479,6 +493,69 @@ class FirebaseTravelRepository(
             throw e
         } catch (e: Exception) {
             Result.failure(Exception(handleFirestoreError(e, OperationType.CREATE, path), e))
+        }
+    }
+
+    override suspend fun updateGroup(groupId: String, request: UpdateGroupRequest): Result<Unit> {
+        val path = "groups/$groupId"
+        return try {
+            val uid = requireUid()
+            val groupRef = db.collection("groups").document(groupId)
+            val snap = groupRef.get().await()
+            if (!snap.exists()) {
+                return Result.failure(IllegalArgumentException("Travel group not found."))
+            }
+            if (snap.getString("adminUid") != uid) {
+                return Result.failure(IllegalAccessException("Only the group Admin can edit trip details."))
+            }
+            val effectiveStart = request.startDate?.trim()?.take(32) ?: snap.getString("startDate").orEmpty()
+            val effectiveEnd = request.endDate?.trim()?.take(32) ?: snap.getString("endDate").orEmpty()
+            if (Formatters.isEndDateBeforeStartDate(effectiveStart, effectiveEnd)) {
+                return Result.failure(IllegalArgumentException("End date cannot be earlier than start date."))
+            }
+
+            val updates = mutableMapOf<String, Any?>(
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            request.name?.trim()?.take(100)?.let {
+                require(it.isNotBlank()) { "Trip name cannot be empty." }
+                updates["name"] = it
+            }
+            request.destination?.trim()?.take(120)?.let {
+                require(it.isNotBlank()) { "Destination cannot be empty." }
+                updates["destination"] = it
+            }
+            request.startDate?.trim()?.take(32)?.let {
+                require(it.isNotBlank()) { "Start date cannot be empty." }
+                updates["startDate"] = it
+            }
+            request.endDate?.trim()?.take(32)?.let {
+                require(it.isNotBlank()) { "End date cannot be empty." }
+                updates["endDate"] = it
+            }
+            request.description?.trim()?.take(500)?.let {
+                updates["description"] = it
+            }
+            if (request.clearDestinationCoordinates) {
+                updates["destinationLatitude"] = null
+                updates["destinationLongitude"] = null
+            } else if (request.destinationLatitude != null && request.destinationLongitude != null) {
+                require(request.destinationLatitude in -90.0..90.0 && request.destinationLongitude in -180.0..180.0) {
+                    "Destination coordinates are invalid."
+                }
+                updates["destinationLatitude"] = request.destinationLatitude
+                updates["destinationLongitude"] = request.destinationLongitude
+            }
+
+            groupRef.update(updates).await()
+            val groupName = (updates["name"] as? String) ?: snap.getString("name").orEmpty()
+            val profile = fetchCurrentUserProfileOrFallback(uid)
+            logActivity(groupId, groupName, "group", profile.name, "Updated trip details for \"$groupName\"")
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(Exception(handleFirestoreError(e, OperationType.UPDATE, path), e))
         }
     }
 

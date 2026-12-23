@@ -148,7 +148,7 @@ class MainActivity : ComponentActivity() {
                             val networkMonitor = remember(appContext) {
                                 NetworkMonitor(appContext)
                             }
-                            val weatherService = remember { WeatherService() }
+                            val weatherService = remember(appContext) { WeatherService(appContext) }
 
                             val factory = remember(
                                 user.uid,
@@ -163,7 +163,8 @@ class MainActivity : ComponentActivity() {
                                         DashboardViewModel(
                                             repository = repository,
                                             networkMonitor = networkMonitor,
-                                            notificationPrefsFlow = preferencesManager.notificationPreferencesFlow
+                                            notificationPrefsFlow = preferencesManager.notificationPreferencesFlow,
+                                            weatherService = weatherService
                                         )
                                     }
                                     initializer { GroupDetailViewModel(repository, weatherService, networkMonitor) }

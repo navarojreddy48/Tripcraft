@@ -180,4 +180,82 @@ object Formatters {
             false
         }
     }
+
+    private val isoDateRegex = Regex("^\\d{4}-\\d{2}-\\d{2}$")
+
+    fun isValidIsoDate(isoDate: String?): Boolean {
+        if (isoDate.isNullOrBlank()) return false
+        val trimmed = isoDate.trim()
+        if (!isoDateRegex.matches(trimmed)) return false
+        return runCatching {
+            SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
+                isLenient = false
+                timeZone = TimeZone.getTimeZone("UTC")
+            }.parse(trimmed) != null
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Formats UTC epoch millis from Material 3 DatePickerState into yyyy-MM-dd without timezone drift.
+     */
+    fun epochMillisToIsoDate(epochMillis: Long): String {
+        val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        fmt.timeZone = TimeZone.getTimeZone("UTC")
+        return fmt.format(Date(epochMillis))
+    }
+
+    /**
+     * Parses a yyyy-MM-dd string into UTC midnight epoch millis for Material 3 DatePickerState.
+     */
+    fun isoDateToEpochMillis(isoDate: String?): Long? {
+        if (!isValidIsoDate(isoDate)) return null
+        return runCatching {
+            SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
+                isLenient = false
+                timeZone = TimeZone.getTimeZone("UTC")
+            }.parse(isoDate!!.trim())?.time
+        }.getOrNull()
+    }
+
+    /**
+     * Returns true when both start and end dates are valid yyyy-MM-dd strings and endDate < startDate.
+     */
+    fun isEndDateBeforeStartDate(startDate: String?, endDate: String?): Boolean {
+        if (!isValidIsoDate(startDate) || !isValidIsoDate(endDate)) return false
+        return endDate!!.trim() < startDate!!.trim()
+    }
+
+    /**
+     * Formats 24-hour (hour, minute) from Material 3 TimePickerState into "hh:mm a" (e.g. "09:30 AM").
+     */
+    fun formatTime12Hour(hour: Int, minute: Int): String {
+        val h = hour.coerceIn(0, 23)
+        val m = minute.coerceIn(0, 59)
+        val period = if (h < 12) "AM" else "PM"
+        val displayHour = when {
+            h == 0 -> 12
+            h > 12 -> h - 12
+            else -> h
+        }
+        return String.format(Locale.US, "%02d:%02d %s", displayHour, m, period)
+    }
+
+    /**
+     * Parses a stored time string like "09:30 AM", "9:00 pm", or "14:15" into (hour24, minute).
+     */
+    fun parseTimeToHourMinute(raw: String?): Pair<Int, Int>? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isBlank()) return null
+        val patterns = listOf("hh:mm a", "h:mm a", "HH:mm", "H:mm")
+        for (pattern in patterns) {
+            val parsed = runCatching {
+                SimpleDateFormat(pattern, Locale.US).apply { isLenient = false }.parse(trimmed.uppercase(Locale.US))
+            }.getOrNull()
+            if (parsed != null) {
+                val cal = java.util.Calendar.getInstance().apply { time = parsed }
+                return cal.get(java.util.Calendar.HOUR_OF_DAY) to cal.get(java.util.Calendar.MINUTE)
+            }
+        }
+        return null
+    }
 }

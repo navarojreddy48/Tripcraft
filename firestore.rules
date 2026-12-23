@@ -158,6 +158,8 @@ service cloud.firestore {
     function isValidGroup(data) {
       return isValidString(data.name, 1, 100) &&
              isValidString(data.destination, 1, 120) &&
+             (!('destinationLatitude' in data) || data.destinationLatitude == null || (data.destinationLatitude is number && data.destinationLatitude >= -90 && data.destinationLatitude <= 90)) &&
+             (!('destinationLongitude' in data) || data.destinationLongitude == null || (data.destinationLongitude is number && data.destinationLongitude >= -180 && data.destinationLongitude <= 180)) &&
              isValidString(data.description, 0, 500) &&
              isValidString(data.startDate, 1, 32) &&
              isValidString(data.endDate, 1, 32) &&
@@ -479,7 +481,8 @@ service cloud.firestore {
                          'createdAt', 'updatedAt'
                        ]) &&
                        incoming().keys().hasOnly([
-                         'name', 'destination', 'description', 'startDate', 'endDate',
+                         'name', 'destination', 'destinationLatitude', 'destinationLongitude',
+                         'description', 'startDate', 'endDate',
                          'inviteCode', 'currency', 'status', 'reopened', 'completedAt', 'adminUid',
                          'autoApproveExpenses', 'memberUids', 'coAdminUids', 'totalExpenses',
                          'pendingApprovalsCount', 'createdAt', 'updatedAt'
@@ -496,7 +499,8 @@ service cloud.firestore {
                            request.auth.uid == existing().adminUid &&
                            existing().adminUid in incoming().memberUids &&
                            incoming().diff(existing()).affectedKeys().hasOnly([
-                             'name', 'destination', 'description', 'startDate', 'endDate',
+                             'name', 'destination', 'destinationLatitude', 'destinationLongitude',
+                             'description', 'startDate', 'endDate',
                              'currency', 'status', 'reopened', 'completedAt', 'inviteCode',
                              'autoApproveExpenses', 'memberUids', 'coAdminUids', 'updatedAt'
                            ])

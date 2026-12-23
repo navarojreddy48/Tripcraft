@@ -69,7 +69,9 @@ import com.example.data.models.ItineraryItemType
 import com.example.ui.components.BadgeTone
 import com.example.ui.components.StatusPill
 import com.example.ui.components.TravelCard
+import com.example.ui.components.TravelDatePickerField
 import com.example.ui.components.TravelTextField
+import com.example.ui.components.TravelTimePickerField
 import com.example.ui.theme.BorderSlate
 import com.example.ui.theme.CardBackground
 import com.example.ui.theme.DangerRed
@@ -230,12 +232,16 @@ fun DayControlHeaderCard(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        TravelTextField(
+                        TravelDatePickerField(
+                            label = "Day ${day.dayNumber} Date",
                             value = dateInput,
-                            onValueChange = { dateInput = it; dateError = null },
-                            label = "Day ${day.dayNumber} Date (YYYY-MM-DD)",
-                            placeholder = "e.g. 2026-12-20",
-                            leadingIcon = Icons.Outlined.CalendarToday,
+                            onDateSelected = { picked ->
+                                dateInput = picked
+                                dateError = null
+                            },
+                            placeholder = "Pick date",
+                            allowClear = true,
+                            onClear = { dateInput = ""; dateError = null },
                             modifier = Modifier.weight(1f),
                             testTag = "pdf_inline_day_date_input_${day.dayNumber}"
                         )
@@ -566,9 +572,10 @@ fun EditableActivityTimelineCard(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        TravelTextField(
+                        TravelTimePickerField(
+                            label = "Start Time",
                             value = startTimeText,
-                            onValueChange = { updated ->
+                            onTimeSelected = { updated ->
                                 startTimeText = updated
                                 onInlineChange(
                                     activity.copy(
@@ -577,9 +584,7 @@ fun EditableActivityTimelineCard(
                                     )
                                 )
                             },
-                            label = "Start Time",
-                            placeholder = "09:30 AM",
-                            leadingIcon = Icons.Outlined.Schedule,
+                            placeholder = "Flexible",
                             modifier = Modifier.weight(1f),
                             testTag = "pdf_inline_activity_time_${activity.id}"
                         )
@@ -942,15 +947,14 @@ fun EditableMealTimelineCard(
                         leadingIcon = Icons.Outlined.LocationOn,
                         testTag = "pdf_inline_meal_location_${meal.id}"
                     )
-                    TravelTextField(
+                    TravelTimePickerField(
+                        label = "Time (optional)",
                         value = timeText,
-                        onValueChange = { updated ->
+                        onTimeSelected = { updated ->
                             timeText = updated
                             onInlineChange(meal.copy(time = updated.trim().ifBlank { null }?.take(40)))
                         },
-                        label = "Flexible Time (optional)",
-                        placeholder = "01:00 PM",
-                        leadingIcon = Icons.Outlined.Schedule,
+                        placeholder = "Flexible",
                         testTag = "pdf_inline_meal_time_${meal.id}"
                     )
                     TravelTextField(

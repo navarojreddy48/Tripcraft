@@ -40,6 +40,7 @@ import com.example.data.models.TaskPriority
 import com.example.data.models.TaskStatus
 import com.example.data.models.TravelGroup
 import com.example.data.models.TripBudget
+import com.example.data.models.UpdateGroupRequest
 import com.example.data.models.UpdateItineraryItemRequest
 import com.example.data.remote.GeocodedLocation
 import com.example.data.remote.WeatherService
@@ -69,7 +70,8 @@ import kotlinx.coroutines.launch
 data class WeatherUiState(
     val isLoading: Boolean = false,
     val weather: DestinationWeather? = null,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val needsDestinationSelection: Boolean = false
 )
 
 data class GroupDetailUiState(
@@ -316,21 +318,37 @@ class GroupDetailViewModel(
                         viewModelScope.launch { repository.closePoll(groupId, expired.id) }
                     }
 
-                // Trigger live weather fetch once when destination or first geocoded itinerary stop becomes available
-                val destination = core.group?.destination.orEmpty().trim()
-                val firstMapped = sec.itinerary.firstOrNull { it.hasCoordinates }
-                val weatherKey = if (firstMapped != null) {
-                    "${firstMapped.latitude},${firstMapped.longitude}"
-                } else {
-                    destination
-                }
-                if (weatherKey.isNotBlank() && weatherKey != lastWeatherQueryKey) {
-                    lastWeatherQueryKey = weatherKey
-                    fetchWeatherFor(
-                        destinationName = firstMapped?.location?.ifBlank { destination } ?: destination,
-                        lat = firstMapped?.latitude,
-                        lon = firstMapped?.longitude
-                    )
+                // Trigger live weather fetch using ONLY the trip destination's saved coordinates.
+                // Never guess or substitute an itinerary stop's coordinates.
+                val group = core.group
+                if (group != null) {
+                    if (group.hasDestinationCoordinates) {
+                        val weatherKey = "${group.destination}|${group.destinationLatitude},${group.destinationLongitude}"
+                        if (weatherKey != lastWeatherQueryKey) {
+                            lastWeatherQueryKey = weatherKey
+                            fetchWeatherFor(
+                                destinationName = group.destination.ifBlank { "Destination" },
+                                lat = group.destinationLatitude,
+                                lon = group.destinationLongitude
+                            )
+                        }
+                    } else {
+                        lastWeatherQueryKey = ""
+                        _uiState.update { state ->
+                            if (state.weatherState.needsDestinationSelection && state.weatherState.weather == null) {
+                                state
+                            } else {
+                                state.copy(
+                                    weatherState = WeatherUiState(
+                                        isLoading = false,
+                                        weather = null,
+                                        errorMessage = null,
+                                        needsDestinationSelection = true
+                                    )
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -390,30 +408,52 @@ class GroupDetailViewModel(
     // --- Live Weather & Geocoding ---
 
     fun refreshWeather(force: Boolean = true) {
-        val state = _uiState.value
-        val destination = state.group?.destination.orEmpty().trim()
-        val firstMapped = state.itineraryDays.flatMap { it.items }.firstOrNull { it.hasCoordinates }
-        if (destination.isBlank() && firstMapped == null) {
+        val group = _uiState.value.group
+        if (group == null || !group.hasDestinationCoordinates) {
+            lastWeatherQueryKey = ""
             _uiState.update {
-                it.copy(weatherState = it.weatherState.copy(isLoading = false, errorMessage = "Add a trip destination or stop location to view live weather."))
+                it.copy(
+                    weatherState = WeatherUiState(
+                        isLoading = false,
+                        weather = null,
+                        errorMessage = null,
+                        needsDestinationSelection = true
+                    )
+                )
             }
             return
         }
         if (force) {
+            val destination = group.destination.trim().ifBlank { "Destination" }
+            lastWeatherQueryKey = "$destination|${group.destinationLatitude},${group.destinationLongitude}"
             fetchWeatherFor(
-                destinationName = firstMapped?.location?.ifBlank { destination } ?: destination,
-                lat = firstMapped?.latitude,
-                lon = firstMapped?.longitude
+                destinationName = destination,
+                lat = group.destinationLatitude,
+                lon = group.destinationLongitude
             )
         }
     }
 
     private fun fetchWeatherFor(destinationName: String, lat: Double?, lon: Double?) {
+        if (lat == null || lon == null || lat !in -90.0..90.0 || lon !in -180.0..180.0) {
+            _uiState.update {
+                it.copy(
+                    weatherState = WeatherUiState(
+                        isLoading = false,
+                        weather = null,
+                        errorMessage = null,
+                        needsDestinationSelection = true
+                    )
+                )
+            }
+            return
+        }
         if (!_uiState.value.isOnline) {
             _uiState.update {
                 it.copy(
                     weatherState = it.weatherState.copy(
                         isLoading = false,
+                        needsDestinationSelection = false,
                         errorMessage = if (it.weatherState.weather == null) "Offline — connect to the internet to fetch live weather." else null
                     )
                 )
@@ -421,11 +461,26 @@ class GroupDetailViewModel(
             return
         }
         viewModelScope.launch {
-            _uiState.update { it.copy(weatherState = it.weatherState.copy(isLoading = true, errorMessage = null)) }
+            _uiState.update {
+                it.copy(
+                    weatherState = it.weatherState.copy(
+                        isLoading = true,
+                        errorMessage = null,
+                        needsDestinationSelection = false
+                    )
+                )
+            }
             weatherService.fetchDestinationWeather(destinationName, lat, lon)
                 .onSuccess { weather ->
                     _uiState.update {
-                        it.copy(weatherState = WeatherUiState(isLoading = false, weather = weather, errorMessage = null))
+                        it.copy(
+                            weatherState = WeatherUiState(
+                                isLoading = false,
+                                weather = weather,
+                                errorMessage = null,
+                                needsDestinationSelection = false
+                            )
+                        )
                     }
                 }
                 .onFailure { err ->
@@ -433,6 +488,7 @@ class GroupDetailViewModel(
                         it.copy(
                             weatherState = it.weatherState.copy(
                                 isLoading = false,
+                                needsDestinationSelection = false,
                                 errorMessage = err.message ?: "Weather currently unavailable."
                             )
                         )
@@ -441,10 +497,51 @@ class GroupDetailViewModel(
         }
     }
 
-    fun lookupCoordinates(query: String, onResult: (Result<GeocodedLocation>) -> Unit) {
+    fun searchPlaces(query: String, onResult: (Result<List<GeocodedLocation>>) -> Unit) {
+        val group = _uiState.value.group
         viewModelScope.launch {
-            val res = weatherService.geocodePlace(query)
+            val res = weatherService.searchPlaces(
+                query = query,
+                biasLatitude = group?.destinationLatitude,
+                biasLongitude = group?.destinationLongitude
+            )
             onResult(res)
+        }
+    }
+
+    fun updateGroup(request: UpdateGroupRequest, onSuccess: () -> Unit = {}) {
+        val groupId = _uiState.value.groupId
+        if (!_uiState.value.currentUserRole.canCompleteTrip()) {
+            _uiState.update { it.copy(errorMessage = "Only the group Admin can edit trip details.") }
+            return
+        }
+        val effectiveStart = request.startDate ?: _uiState.value.group?.startDate.orEmpty()
+        val effectiveEnd = request.endDate ?: _uiState.value.group?.endDate.orEmpty()
+        if (Formatters.isEndDateBeforeStartDate(effectiveStart, effectiveEnd)) {
+            _uiState.update { it.copy(errorMessage = "End date cannot be earlier than start date.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.updateGroup(groupId, request)
+                .onSuccess {
+                    lastWeatherQueryKey = ""
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            successMessage = "Trip details updated."
+                        )
+                    }
+                    onSuccess()
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            errorMessage = err.message ?: "Could not update trip details."
+                        )
+                    }
+                }
         }
     }
 

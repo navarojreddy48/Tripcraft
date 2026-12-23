@@ -44,6 +44,7 @@ import com.example.ui.components.TravelBottomDestinations
 import com.example.ui.components.TravelTopAppBar
 import com.example.ui.screens.dashboard.DashboardScreen
 import com.example.ui.screens.expenses.ExpensesOverviewScreen
+import com.example.ui.screens.groups.EditTripScreen
 import com.example.ui.screens.groups.GroupDetailActions
 import com.example.ui.screens.groups.GroupDetailsScreen
 import com.example.ui.screens.groups.GroupsScreen
@@ -71,10 +72,15 @@ object TravelRoutes {
     const val PROFILE = "profile"
     const val NOTIFICATIONS = "notifications"
     const val GROUP_DETAILS = "group/{groupId}?tab={tab}"
+    const val EDIT_TRIP = "group/{groupId}/edit"
     const val PDF_IMPORT = "pdf_import?groupId={groupId}"
 
     fun groupDetails(groupId: String, tab: String = "OVERVIEW"): String {
         return "group/$groupId?tab=$tab"
+    }
+
+    fun editTrip(groupId: String): String {
+        return "group/$groupId/edit"
     }
 
     fun pdfImport(groupId: String? = null): String {
@@ -114,6 +120,7 @@ fun TravelPlannerAuthenticatedApp(
         TravelRoutes.NOTIFICATIONS -> "Notifications"
         TravelRoutes.PDF_IMPORT -> "Import Plan from PDF"
         TravelRoutes.GROUP_DETAILS -> groupDetailState.group?.name?.ifBlank { "Group Details" } ?: "Group Details"
+        TravelRoutes.EDIT_TRIP -> "Edit Trip"
         else -> "Travel Planner"
     }
 
@@ -183,11 +190,12 @@ fun TravelPlannerAuthenticatedApp(
                             user = currentUser,
                             uiState = dashboardState,
                             onRefresh = dashboardViewModel::refreshAll,
-                            onCreateGroup = { n, d, s, e, desc ->
-                                dashboardViewModel.createGroup(n, d, s, e, desc) { created ->
+                            onCreateGroup = { n, d, s, e, desc, lat, lon ->
+                                dashboardViewModel.createGroup(n, d, s, e, desc, lat, lon) { created ->
                                     navController.navigate(TravelRoutes.groupDetails(created.id))
                                 }
                             },
+                            onSearchPlaces = dashboardViewModel::searchPlaces,
                             onJoinGroup = { code ->
                                 dashboardViewModel.joinGroup(code) { joined ->
                                     navController.navigate(TravelRoutes.groupDetails(joined.id))
@@ -229,11 +237,12 @@ fun TravelPlannerAuthenticatedApp(
                         GroupsScreen(
                             uiState = dashboardState,
                             onRefresh = dashboardViewModel::refreshAll,
-                            onCreateGroup = { n, d, s, e, desc ->
-                                dashboardViewModel.createGroup(n, d, s, e, desc) { created ->
+                            onCreateGroup = { n, d, s, e, desc, lat, lon ->
+                                dashboardViewModel.createGroup(n, d, s, e, desc, lat, lon) { created ->
                                     navController.navigate(TravelRoutes.groupDetails(created.id))
                                 }
                             },
+                            onSearchPlaces = dashboardViewModel::searchPlaces,
                             onJoinGroup = { code ->
                                 dashboardViewModel.joinGroup(code) { joined ->
                                     navController.navigate(TravelRoutes.groupDetails(joined.id))
@@ -329,7 +338,9 @@ fun TravelPlannerAuthenticatedApp(
                                 onConfirmSettlement = groupDetailViewModel::confirmSettlement,
                                 onCancelSettlement = groupDetailViewModel::cancelSettlement,
                                 onRefreshWeather = { groupDetailViewModel.refreshWeather(force = true) },
-                                onLookupCoordinates = groupDetailViewModel::lookupCoordinates,
+                                onSearchPlaces = groupDetailViewModel::searchPlaces,
+                                onUpdateGroup = { req -> groupDetailViewModel.updateGroup(req) },
+                                onEditTripClick = { navController.navigate(TravelRoutes.editTrip(groupId)) },
                                 onAddItineraryItem = groupDetailViewModel::addItineraryItem,
                                 onUpdateItineraryItem = groupDetailViewModel::updateItineraryItem,
                                 onUpdateItineraryStatus = groupDetailViewModel::updateItineraryStatus,
@@ -364,6 +375,33 @@ fun TravelPlannerAuthenticatedApp(
                             currentUserId = currentUser?.id.orEmpty(),
                             uiState = groupDetailState,
                             actions = actions
+                        )
+                    }
+
+                    composable(
+                        route = TravelRoutes.EDIT_TRIP,
+                        arguments = listOf(
+                            navArgument("groupId") { type = NavType.StringType }
+                        )
+                    ) { entry ->
+                        val groupId = entry.arguments?.getString("groupId").orEmpty()
+                        LaunchedEffect(groupId) {
+                            if (groupId.isNotBlank() && groupDetailState.groupId != groupId) {
+                                groupDetailViewModel.loadGroup(groupId)
+                            }
+                        }
+                        EditTripScreen(
+                            group = groupDetailState.group?.takeIf { it.id == groupId },
+                            currentUserRole = groupDetailState.currentUserRole,
+                            isBusy = groupDetailState.isBusy,
+                            errorMessage = groupDetailState.errorMessage,
+                            onSearchPlaces = groupDetailViewModel::searchPlaces,
+                            onSave = { req ->
+                                groupDetailViewModel.updateGroup(req) {
+                                    navController.popBackStack()
+                                }
+                            },
+                            onBack = { navController.popBackStack() }
                         )
                     }
 

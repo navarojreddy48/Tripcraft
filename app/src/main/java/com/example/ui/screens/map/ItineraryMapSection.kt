@@ -71,6 +71,7 @@ import com.example.data.models.UpdateItineraryItemRequest
 import com.example.data.remote.GeocodedLocation
 import com.example.ui.components.BadgeTone
 import com.example.ui.components.EmptyStateCard
+import com.example.ui.components.PlaceSearchPickerDialog
 import com.example.ui.components.PrimaryButton
 import com.example.ui.components.SecondaryButton
 import com.example.ui.components.SectionHeader
@@ -98,7 +99,7 @@ import kotlin.math.max
 fun ItineraryMapSection(
     uiState: GroupDetailUiState,
     onUpdateItemCoordinates: (String, UpdateItineraryItemRequest) -> Unit,
-    onLookupCoordinates: (String, (Result<GeocodedLocation>) -> Unit) -> Unit
+    onSearchPlaces: (String, (Result<List<GeocodedLocation>>) -> Unit) -> Unit
 ) {
     val context = LocalContext.current
     val canManageLocations = uiState.currentUserRole.canManageMapLocations()
@@ -434,8 +435,10 @@ fun ItineraryMapSection(
         CoordinateEditorDialog(
             item = item,
             defaultDestinationHint = uiState.group?.destination.orEmpty(),
+            biasLatitude = uiState.group?.destinationLatitude,
+            biasLongitude = uiState.group?.destinationLongitude,
             onDismiss = { editingLocationItem = null },
-            onLookup = onLookupCoordinates,
+            onSearchPlaces = onSearchPlaces,
             onSave = { lat, lng ->
                 onUpdateItemCoordinates(
                     item.id,
@@ -632,22 +635,22 @@ private fun InteractiveRouteMapCard(
 private fun CoordinateEditorDialog(
     item: ItineraryItem,
     defaultDestinationHint: String,
+    biasLatitude: Double?,
+    biasLongitude: Double?,
     onDismiss: () -> Unit,
-    onLookup: (String, (Result<GeocodedLocation>) -> Unit) -> Unit,
+    onSearchPlaces: (String, (Result<List<GeocodedLocation>>) -> Unit) -> Unit,
     onSave: (Double?, Double?) -> Unit
 ) {
-    var searchQuery by remember {
-        mutableStateOf(
-            listOf(item.title, item.location, defaultDestinationHint)
-                .filter { it.isNotBlank() }
-                .take(2)
-                .joinToString(", ")
-        )
+    val initialQuery = remember(item, defaultDestinationHint) {
+        listOf(item.title, item.location, defaultDestinationHint)
+            .filter { it.isNotBlank() }
+            .take(2)
+            .joinToString(", ")
     }
     var latText by remember { mutableStateOf(item.latitude?.toString().orEmpty()) }
     var lngText by remember { mutableStateOf(item.longitude?.toString().orEmpty()) }
-    var isLookingUp by remember { mutableStateOf(false) }
     var feedback by remember { mutableStateOf<String?>(null) }
+    var showPlacePicker by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -670,30 +673,9 @@ private fun CoordinateEditorDialog(
                         fontWeight = FontWeight.SemiBold
                     )
                 )
-                TravelTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    label = "Search Place Name",
-                    placeholder = "e.g., Baga Beach, Goa",
-                    leadingIcon = Icons.Outlined.Search
-                )
                 SecondaryButton(
-                    text = if (isLookingUp) "Looking up..." else "Lookup Coordinates",
-                    enabled = !isLookingUp && searchQuery.isNotBlank(),
-                    onClick = {
-                        isLookingUp = true
-                        feedback = null
-                        onLookup(searchQuery) { result ->
-                            isLookingUp = false
-                            result.onSuccess { geo ->
-                                latText = String.format(java.util.Locale.US, "%.5f", geo.latitude)
-                                lngText = String.format(java.util.Locale.US, "%.5f", geo.longitude)
-                                feedback = "Found: ${geo.displayName}"
-                            }.onFailure { err ->
-                                feedback = err.message ?: "Could not find coordinates."
-                            }
-                        }
-                    },
+                    text = "Search & Choose Place",
+                    onClick = { showPlacePicker = true },
                     icon = Icons.Outlined.MyLocation,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -741,4 +723,22 @@ private fun CoordinateEditorDialog(
             TextButton(onClick = onDismiss) { Text("Cancel", color = SecondaryText) }
         }
     )
+
+    if (showPlacePicker) {
+        PlaceSearchPickerDialog(
+            title = "Pin Stop Location",
+            initialQuery = initialQuery,
+            autoSearchOnOpen = initialQuery.isNotBlank(),
+            biasLatitude = biasLatitude,
+            biasLongitude = biasLongitude,
+            onSearch = onSearchPlaces,
+            onDismiss = { showPlacePicker = false },
+            onPlaceSelected = { geo ->
+                latText = String.format(java.util.Locale.US, "%.5f", geo.latitude)
+                lngText = String.format(java.util.Locale.US, "%.5f", geo.longitude)
+                feedback = "Selected: ${geo.displayName}"
+                showPlacePicker = false
+            }
+        )
+    }
 }

@@ -70,10 +70,12 @@ import com.example.data.models.ExtractedTransport
 import com.example.data.models.ExtractedTravelPlan
 import com.example.data.remote.GeocodedLocation
 import com.example.ui.components.ErrorBanner
+import com.example.ui.components.PlaceSearchPickerDialog
 import com.example.ui.components.PrimaryButton
 import com.example.ui.components.SecondaryButton
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.TravelCard
+import com.example.ui.components.TravelDatePickerField
 import com.example.ui.components.TravelTextField
 import com.example.ui.screens.auth.SuccessBanner
 import com.example.ui.theme.BorderSlate
@@ -106,7 +108,7 @@ fun PdfPlanPreviewSection(
     onCaptureUndoCheckpoint: () -> Unit,
     onUndoEdit: () -> Unit,
     onResetToOriginal: () -> Unit,
-    onEditTripMetadata: (String, String, String, String, String, Boolean) -> Unit,
+    onEditTripMetadata: (String, String, String, String, String, Boolean, Double?, Double?) -> Unit,
     onAddDay: () -> Int,
     onEditDayDate: (Int, String) -> Unit,
     onRemoveDay: (Int) -> Unit,
@@ -136,7 +138,7 @@ fun PdfPlanPreviewSection(
     onToggleIncludeTransport: (Boolean) -> Unit,
     onToggleTransferBudget: (Boolean) -> Unit,
     onResolveAllCoordinates: () -> Unit,
-    onLookupSingleCoordinate: (String, (Result<GeocodedLocation>) -> Unit) -> Unit,
+    onSearchPlaces: (String, (Result<List<GeocodedLocation>>) -> Unit) -> Unit,
     onChooseAnotherPdf: () -> Unit,
     onProceedToGroupSelection: () -> Unit
 ) {
@@ -329,12 +331,13 @@ fun PdfPlanPreviewSection(
                 InlineEditableTripSummaryCard(
                     plan = plan,
                     isEditing = editingTripInline,
+                    onSearchPlaces = onSearchPlaces,
                     onToggleEdit = {
                         if (!editingTripInline) onCaptureUndoCheckpoint()
                         editingTripInline = !editingTripInline
                     },
-                    onInlineUpdate = { name, dest, start, end, budget ->
-                        onEditTripMetadata(name, dest, start, end, budget, false)
+                    onInlineUpdate = { name, dest, start, end, budget, lat, lon ->
+                        onEditTripMetadata(name, dest, start, end, budget, false, lat, lon)
                     }
                 )
             }
@@ -765,7 +768,9 @@ fun PdfPlanPreviewSection(
             dayNumber = sourceDay,
             availableDays = dayNumbers,
             existing = existing,
-            onLookupCoordinates = onLookupSingleCoordinate,
+            biasLatitude = plan.destinationLatitude,
+            biasLongitude = plan.destinationLongitude,
+            onSearchPlaces = onSearchPlaces,
             onDismiss = { coordinatesDialogActivity = null },
             onSave = { targetDay, updated ->
                 onSaveActivity(sourceDay, targetDay, updated, false)
@@ -813,29 +818,34 @@ fun PdfPlanPreviewSection(
 private fun InlineEditableTripSummaryCard(
     plan: ExtractedTravelPlan,
     isEditing: Boolean,
+    onSearchPlaces: (String, (Result<List<GeocodedLocation>>) -> Unit) -> Unit,
     onToggleEdit: () -> Unit,
-    onInlineUpdate: (String, String, String, String, String) -> Unit
+    onInlineUpdate: (String, String, String, String, String, Double?, Double?) -> Unit
 ) {
     var tripName by remember { mutableStateOf(plan.tripName.orEmpty()) }
     var destination by remember { mutableStateOf(plan.destination.orEmpty()) }
+    var destLat by remember { mutableStateOf(plan.destinationLatitude) }
+    var destLon by remember { mutableStateOf(plan.destinationLongitude) }
     var startDate by remember { mutableStateOf(plan.startDate.orEmpty()) }
     var endDate by remember { mutableStateOf(plan.endDate.orEmpty()) }
     var budgetText by remember {
         mutableStateOf(plan.estimatedBudget?.let { if (it > 0.0) it.toLong().toString() else "" }.orEmpty())
     }
+    var showDestPicker by remember { mutableStateOf(false) }
 
-    LaunchedEffect(plan.tripName, plan.destination, plan.startDate, plan.endDate, plan.estimatedBudget) {
+    LaunchedEffect(plan.tripName, plan.destination, plan.destinationLatitude, plan.destinationLongitude, plan.startDate, plan.endDate, plan.estimatedBudget) {
         if (!isEditing) {
             tripName = plan.tripName.orEmpty()
             destination = plan.destination.orEmpty()
+            destLat = plan.destinationLatitude
+            destLon = plan.destinationLongitude
             startDate = plan.startDate.orEmpty()
             endDate = plan.endDate.orEmpty()
             budgetText = plan.estimatedBudget?.let { if (it > 0.0) it.toLong().toString() else "" }.orEmpty()
         }
     }
 
-    val startDateError = startDate.trim().let { it.isNotBlank() && !TRIP_ISO_DATE_REGEX.matches(it) }
-    val endDateError = endDate.trim().let { it.isNotBlank() && !TRIP_ISO_DATE_REGEX.matches(it) }
+    val dateOrderInvalid = Formatters.isEndDateBeforeStartDate(startDate, endDate)
     val parsedBudgetPreview = budgetText.trim().replace(",", "").toDoubleOrNull()?.takeIf { it > 0.0 }
 
     Surface(
@@ -947,7 +957,7 @@ private fun InlineEditableTripSummaryCard(
                         value = tripName,
                         onValueChange = { updated ->
                             tripName = updated
-                            onInlineUpdate(updated, destination, startDate, endDate, budgetText)
+                            onInlineUpdate(updated, destination, startDate, endDate, budgetText, destLat, destLon)
                         },
                         label = "Trip Name",
                         placeholder = "e.g. Rajasthan Heritage Tour",
@@ -957,46 +967,70 @@ private fun InlineEditableTripSummaryCard(
                         value = destination,
                         onValueChange = { updated ->
                             destination = updated
-                            onInlineUpdate(tripName, updated, startDate, endDate, budgetText)
+                            destLat = null
+                            destLon = null
+                            onInlineUpdate(tripName, updated, startDate, endDate, budgetText, null, null)
                         },
                         label = "Destination",
                         placeholder = "e.g. Jaipur & Udaipur, India",
                         leadingIcon = Icons.Outlined.LocationOn,
                         testTag = "pdf_inline_trip_destination"
                     )
+                    SecondaryButton(
+                        text = if (destLat != null && destLon != null) {
+                            "Destination Pinned (Change)"
+                        } else {
+                            "Search & Choose Destination"
+                        },
+                        icon = Icons.Outlined.LocationOn,
+                        onClick = { showDestPicker = true },
+                        modifier = Modifier.fillMaxWidth(),
+                        testTag = "pdf_inline_search_destination_button"
+                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TravelTextField(
-                            value = startDate,
-                            onValueChange = { updated ->
-                                startDate = updated
-                                val safeStart = updated.trim().takeIf { TRIP_ISO_DATE_REGEX.matches(it) }.orEmpty()
-                                val safeEnd = endDate.trim().takeIf { TRIP_ISO_DATE_REGEX.matches(it) }.orEmpty()
-                                onInlineUpdate(tripName, destination, safeStart, safeEnd, budgetText)
-                            },
+                        TravelDatePickerField(
                             label = "Start Date",
-                            placeholder = "YYYY-MM-DD",
-                            leadingIcon = Icons.Outlined.CalendarToday,
+                            value = startDate,
+                            onDateSelected = { updated ->
+                                startDate = updated
+                                val safeEnd = if (Formatters.isEndDateBeforeStartDate(updated, endDate)) endDate else endDate
+                                if (!Formatters.isEndDateBeforeStartDate(updated, safeEnd)) {
+                                    onInlineUpdate(tripName, destination, updated, safeEnd, budgetText, destLat, destLon)
+                                }
+                            },
+                            placeholder = "Pick start",
+                            allowClear = true,
+                            onClear = {
+                                startDate = ""
+                                onInlineUpdate(tripName, destination, "", endDate, budgetText, destLat, destLon)
+                            },
                             modifier = Modifier.weight(1f),
                             testTag = "pdf_inline_trip_start"
                         )
-                        TravelTextField(
-                            value = endDate,
-                            onValueChange = { updated ->
-                                endDate = updated
-                                val safeStart = startDate.trim().takeIf { TRIP_ISO_DATE_REGEX.matches(it) }.orEmpty()
-                                val safeEnd = updated.trim().takeIf { TRIP_ISO_DATE_REGEX.matches(it) }.orEmpty()
-                                onInlineUpdate(tripName, destination, safeStart, safeEnd, budgetText)
-                            },
+                        TravelDatePickerField(
                             label = "End Date",
-                            placeholder = "YYYY-MM-DD",
+                            value = endDate,
+                            onDateSelected = { updated ->
+                                endDate = updated
+                                if (!Formatters.isEndDateBeforeStartDate(startDate, updated)) {
+                                    onInlineUpdate(tripName, destination, startDate, updated, budgetText, destLat, destLon)
+                                }
+                            },
+                            placeholder = "Pick end",
+                            isError = dateOrderInvalid,
+                            allowClear = true,
+                            onClear = {
+                                endDate = ""
+                                onInlineUpdate(tripName, destination, startDate, "", budgetText, destLat, destLon)
+                            },
                             modifier = Modifier.weight(1f),
                             testTag = "pdf_inline_trip_end"
                         )
                     }
-                    if (startDateError || endDateError) {
+                    if (dateOrderInvalid) {
                         Text(
-                            text = "Use YYYY-MM-DD format for travel dates (or leave blank).",
-                            style = MaterialTheme.typography.labelSmall.copy(color = WarningAmber)
+                            text = "End date cannot be earlier than start date.",
+                            style = MaterialTheme.typography.labelSmall.copy(color = DangerRed)
                         )
                     }
                     TravelTextField(
@@ -1006,7 +1040,9 @@ private fun InlineEditableTripSummaryCard(
                             budgetText = cleaned
                             val safeStart = startDate.trim().takeIf { TRIP_ISO_DATE_REGEX.matches(it) }.orEmpty()
                             val safeEnd = endDate.trim().takeIf { TRIP_ISO_DATE_REGEX.matches(it) }.orEmpty()
-                            onInlineUpdate(tripName, destination, safeStart, safeEnd, cleaned)
+                            if (!Formatters.isEndDateBeforeStartDate(safeStart, safeEnd)) {
+                                onInlineUpdate(tripName, destination, safeStart, safeEnd, cleaned, destLat, destLon)
+                            }
                         },
                         label = "Overall Trip Budget (₹ INR)",
                         placeholder = "e.g. 45000",
@@ -1026,5 +1062,24 @@ private fun InlineEditableTripSummaryCard(
                 }
             }
         }
+    }
+
+    if (showDestPicker) {
+        PlaceSearchPickerDialog(
+            title = "Choose Trip Destination",
+            initialQuery = destination,
+            autoSearchOnOpen = destination.isNotBlank(),
+            onSearch = onSearchPlaces,
+            onDismiss = { showDestPicker = false },
+            onPlaceSelected = { place ->
+                destination = place.displayName
+                destLat = place.latitude
+                destLon = place.longitude
+                val safeStart = startDate.trim().takeIf { TRIP_ISO_DATE_REGEX.matches(it) }.orEmpty()
+                val safeEnd = endDate.trim().takeIf { TRIP_ISO_DATE_REGEX.matches(it) }.orEmpty()
+                onInlineUpdate(tripName, place.displayName, safeStart, safeEnd, budgetText, place.latitude, place.longitude)
+                showDestPicker = false
+            }
+        )
     }
 }

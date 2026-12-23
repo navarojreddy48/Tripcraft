@@ -42,9 +42,12 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.ui.components.EmptyStateCard
 import com.example.ui.components.ErrorBanner
+import com.example.data.remote.GeocodedLocation
+import com.example.ui.components.PlaceSearchPickerDialog
 import com.example.ui.components.PrimaryButton
 import com.example.ui.components.SecondaryButton
 import com.example.ui.components.SkeletonCardList
+import com.example.ui.components.TravelDatePickerField
 import com.example.ui.components.TravelTextField
 import com.example.ui.screens.auth.SuccessBanner
 import com.example.ui.screens.dashboard.GroupPreviewCard
@@ -54,6 +57,7 @@ import com.example.ui.theme.PrimaryBackground
 import com.example.ui.theme.PrimaryIndigo
 import com.example.ui.theme.PrimaryIndigoSoft
 import com.example.ui.theme.SecondaryText
+import com.example.utils.Formatters
 import com.example.viewmodel.DashboardUiState
 
 private enum class GroupListTab(val label: String) {
@@ -66,9 +70,12 @@ private enum class GroupListTab(val label: String) {
 fun GroupsScreen(
     uiState: DashboardUiState,
     onRefresh: () -> Unit,
-    onCreateGroup: (String, String, String, String, String) -> Unit,
+    onCreateGroup: (String, String, String, String, String, Double?, Double?) -> Unit,
     onJoinGroup: (String) -> Unit,
     onOpenGroup: (String) -> Unit,
+    onSearchPlaces: (String, (Result<List<GeocodedLocation>>) -> Unit) -> Unit = { _, cb ->
+        cb(Result.failure(IllegalStateException("Place search unavailable.")))
+    },
     onImportFromPdf: () -> Unit = {},
     onClearFeedback: () -> Unit = {}
 ) {
@@ -223,9 +230,10 @@ fun GroupsScreen(
     if (showCreateDialog) {
         CreateGroupDialog(
             isSubmitting = uiState.isSubmittingAction,
+            onSearchPlaces = onSearchPlaces,
             onDismiss = { showCreateDialog = false },
-            onCreate = { name, destination, start, end, desc ->
-                onCreateGroup(name, destination, start, end, desc)
+            onCreate = { name, destination, start, end, desc, lat, lon ->
+                onCreateGroup(name, destination, start, end, desc, lat, lon)
                 showCreateDialog = false
             },
             onImportFromPdf = {
@@ -251,15 +259,23 @@ fun GroupsScreen(
 fun CreateGroupDialog(
     isSubmitting: Boolean,
     onDismiss: () -> Unit,
-    onCreate: (String, String, String, String, String) -> Unit,
+    onCreate: (String, String, String, String, String, Double?, Double?) -> Unit,
+    onSearchPlaces: (String, (Result<List<GeocodedLocation>>) -> Unit) -> Unit = { _, cb ->
+        cb(Result.failure(IllegalStateException("Place search unavailable.")))
+    },
     onImportFromPdf: (() -> Unit)? = null
 ) {
     var name by remember { mutableStateOf("") }
     var destination by remember { mutableStateOf("") }
+    var destinationLat by remember { mutableStateOf<Double?>(null) }
+    var destinationLon by remember { mutableStateOf<Double?>(null) }
     var startDate by remember { mutableStateOf("") }
     var endDate by remember { mutableStateOf("") }
     var description by remember { mutableStateOf("") }
+    var showPlacePicker by remember { mutableStateOf(false) }
     var validationError by remember { mutableStateOf<String?>(null) }
+
+    val dateOrderInvalid = Formatters.isEndDateBeforeStartDate(startDate, endDate)
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -280,7 +296,7 @@ fun CreateGroupDialog(
                 }
                 TravelTextField(
                     value = name,
-                    onValueChange = { name = it },
+                    onValueChange = { name = it; validationError = null },
                     label = "Group Name",
                     placeholder = "Goa Friends Retreat",
                     leadingIcon = Icons.Outlined.Groups,
@@ -288,29 +304,63 @@ fun CreateGroupDialog(
                 )
                 TravelTextField(
                     value = destination,
-                    onValueChange = { destination = it },
+                    onValueChange = {
+                        destination = it
+                        destinationLat = null
+                        destinationLon = null
+                        validationError = null
+                    },
                     label = "Destination",
                     placeholder = "Goa, India",
                     leadingIcon = Icons.Outlined.LocationOn,
                     testTag = "create_group_destination_input"
                 )
+                SecondaryButton(
+                    text = if (destinationLat != null && destinationLon != null) {
+                        "Destination Pinned (Change)"
+                    } else {
+                        "Search & Choose Place"
+                    },
+                    icon = Icons.Outlined.LocationOn,
+                    onClick = { showPlacePicker = true },
+                    modifier = Modifier.fillMaxWidth(),
+                    testTag = "create_group_search_destination_button"
+                )
+                if (destinationLat != null && destinationLon != null) {
+                    Text(
+                        text = String.format(
+                            java.util.Locale.US,
+                            "Selected: %s (%.4f, %.4f)",
+                            destination,
+                            destinationLat,
+                            destinationLon
+                        ),
+                        style = MaterialTheme.typography.labelSmall.copy(color = PrimaryIndigo)
+                    )
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TravelTextField(
-                        value = startDate,
-                        onValueChange = { startDate = it },
+                    TravelDatePickerField(
                         label = "Start Date",
-                        placeholder = "2026-12-20",
-                        leadingIcon = Icons.Outlined.CalendarToday,
+                        value = startDate,
+                        onDateSelected = { startDate = it; validationError = null },
+                        placeholder = "Pick start",
                         modifier = Modifier.weight(1f),
                         testTag = "create_group_start_input"
                     )
-                    TravelTextField(
-                        value = endDate,
-                        onValueChange = { endDate = it },
+                    TravelDatePickerField(
                         label = "End Date",
-                        placeholder = "2026-12-25",
+                        value = endDate,
+                        onDateSelected = { endDate = it; validationError = null },
+                        placeholder = "Pick end",
+                        isError = dateOrderInvalid,
                         modifier = Modifier.weight(1f),
                         testTag = "create_group_end_input"
+                    )
+                }
+                if (dateOrderInvalid) {
+                    Text(
+                        text = "End date cannot be earlier than start date.",
+                        style = MaterialTheme.typography.labelSmall.copy(color = MaterialTheme.colorScheme.error)
                     )
                 }
                 TravelTextField(
@@ -338,10 +388,17 @@ fun CreateGroupDialog(
                 text = "Create",
                 isLoading = isSubmitting,
                 onClick = {
-                    if (name.isBlank() || destination.isBlank() || startDate.isBlank() || endDate.isBlank()) {
-                        validationError = "Fill in group name, destination, and both dates."
-                    } else {
-                        onCreate(name, destination, startDate, endDate, description)
+                    when {
+                        name.isBlank() || destination.isBlank() || startDate.isBlank() || endDate.isBlank() -> {
+                            validationError = "Fill in group name, destination, and both dates."
+                        }
+                        Formatters.isEndDateBeforeStartDate(startDate, endDate) -> {
+                            validationError = "End date cannot be earlier than start date."
+                        }
+                        destinationLat == null || destinationLon == null -> {
+                            validationError = "Tap \"Search & Choose Place\" to pick the exact destination from the list."
+                        }
+                        else -> onCreate(name, destination, startDate, endDate, description, destinationLat, destinationLon)
                     }
                 },
                 testTag = "confirm_create_group_button"
@@ -353,6 +410,23 @@ fun CreateGroupDialog(
             }
         }
     )
+
+    if (showPlacePicker) {
+        PlaceSearchPickerDialog(
+            title = "Choose Trip Destination",
+            initialQuery = destination,
+            autoSearchOnOpen = destination.isNotBlank(),
+            onSearch = onSearchPlaces,
+            onDismiss = { showPlacePicker = false },
+            onPlaceSelected = { place ->
+                destination = place.displayName
+                destinationLat = place.latitude
+                destinationLon = place.longitude
+                validationError = null
+                showPlacePicker = false
+            }
+        )
+    }
 }
 
 @Composable

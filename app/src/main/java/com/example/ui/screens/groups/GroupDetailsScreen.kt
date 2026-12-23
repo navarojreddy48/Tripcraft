@@ -25,6 +25,7 @@ import androidx.compose.material.icons.outlined.Campaign
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DirectionsBus
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Emergency
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.FactCheck
@@ -86,6 +87,7 @@ import com.example.data.models.ReceiptAttachmentDraft
 import com.example.data.models.StartMovementRequest
 import com.example.data.models.TaskPriority
 import com.example.data.models.TaskStatus
+import com.example.data.models.UpdateGroupRequest
 import com.example.data.models.UpdateItineraryItemRequest
 import com.example.data.remote.GeocodedLocation
 import com.example.ui.components.BadgeTone
@@ -171,7 +173,9 @@ data class GroupDetailActions(
     val onConfirmSettlement: (String) -> Unit,
     val onCancelSettlement: (String) -> Unit = {},
     val onRefreshWeather: () -> Unit,
-    val onLookupCoordinates: (String, (Result<GeocodedLocation>) -> Unit) -> Unit,
+    val onSearchPlaces: (String, (Result<List<GeocodedLocation>>) -> Unit) -> Unit,
+    val onUpdateGroup: (UpdateGroupRequest) -> Unit = {},
+    val onEditTripClick: () -> Unit = {},
     val onAddItineraryItem: (Int, String, String, String, String, Int, ItineraryItemType, Double?, Double?) -> Unit,
     val onUpdateItineraryItem: (String, UpdateItineraryItemRequest) -> Unit,
     val onUpdateItineraryStatus: (ItineraryItem, ItineraryItemStatus) -> Unit,
@@ -298,7 +302,7 @@ fun GroupDetailsScreen(
                     GroupSectionTab.MAP -> ItineraryMapSection(
                         uiState = uiState,
                         onUpdateItemCoordinates = actions.onUpdateItineraryItem,
-                        onLookupCoordinates = actions.onLookupCoordinates
+                        onSearchPlaces = actions.onSearchPlaces
                     )
                     GroupSectionTab.ANNOUNCEMENTS -> AnnouncementsSection(
                         uiState = uiState,
@@ -336,7 +340,8 @@ fun GroupDetailsScreen(
                             uiState = uiState,
                             onJumpToTab = { tab -> selectedTabIndex = tab.ordinal },
                             onSetTripCompleted = actions.onSetTripCompleted,
-                            onResetInviteCode = actions.onResetInviteCode
+                            onResetInviteCode = actions.onResetInviteCode,
+                            onEditTripClick = actions.onEditTripClick
                         )
                         GroupSectionTab.MEMBERS -> GroupMembersSection(
                             members = uiState.members,
@@ -354,8 +359,20 @@ fun GroupDetailsScreen(
                             isBusy = uiState.isBusy,
                             weatherState = uiState.weatherState,
                             isOnline = uiState.isOnline,
+                            destinationName = uiState.group?.destination.orEmpty(),
+                            destinationLatitude = uiState.group?.destinationLatitude,
+                            destinationLongitude = uiState.group?.destinationLongitude,
                             onRefreshWeather = actions.onRefreshWeather,
-                            onLookupCoordinates = actions.onLookupCoordinates,
+                            onSearchPlaces = actions.onSearchPlaces,
+                            onSaveDestination = { place ->
+                                actions.onUpdateGroup(
+                                    UpdateGroupRequest(
+                                        destination = place.displayName,
+                                        destinationLatitude = place.latitude,
+                                        destinationLongitude = place.longitude
+                                    )
+                                )
+                            },
                             onAddItem = actions.onAddItineraryItem,
                             onUpdateItem = actions.onUpdateItineraryItem,
                             onUpdateStatus = actions.onUpdateItineraryStatus,
@@ -452,7 +469,8 @@ private fun GroupOverviewSection(
     uiState: GroupDetailUiState,
     onJumpToTab: (GroupSectionTab) -> Unit,
     onSetTripCompleted: (Boolean) -> Unit,
-    onResetInviteCode: () -> Unit
+    onResetInviteCode: () -> Unit,
+    onEditTripClick: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
     val group = uiState.group
@@ -574,6 +592,15 @@ private fun GroupOverviewSection(
 
             if (currentUserRole.canCompleteTrip() && group != null) {
                 Spacer(Modifier.height(12.dp))
+                SecondaryButton(
+                    text = "Edit Trip",
+                    icon = Icons.Outlined.Edit,
+                    enabled = !uiState.isBusy,
+                    onClick = onEditTripClick,
+                    modifier = Modifier.fillMaxWidth(),
+                    testTag = "edit_trip_button"
+                )
+                Spacer(Modifier.height(8.dp))
                 SecondaryButton(
                     text = if (group.isCompleted) "Reopen Trip as Active" else "Mark Trip Completed",
                     icon = if (group.isCompleted) Icons.Outlined.Replay else Icons.Outlined.CheckCircle,

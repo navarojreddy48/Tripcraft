@@ -37,9 +37,12 @@ import com.example.data.models.ExtractedTravelPlan
 import com.example.data.models.ItineraryItemType
 import com.example.data.remote.GeocodedLocation
 import com.example.ui.components.ErrorBanner
+import com.example.ui.components.PlaceSearchPickerDialog
 import com.example.ui.components.PrimaryButton
 import com.example.ui.components.SecondaryButton
+import com.example.ui.components.TravelDatePickerField
 import com.example.ui.components.TravelTextField
+import com.example.ui.components.TravelTimePickerField
 import com.example.ui.theme.CardBackground
 import com.example.ui.theme.MainText
 import com.example.ui.theme.PrimaryIndigo
@@ -98,20 +101,24 @@ fun EditTripMetadataDialog(
                     testTag = "pdf_edit_destination"
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TravelTextField(
-                        value = startDate,
-                        onValueChange = { startDate = it; errorText = null },
+                    TravelDatePickerField(
                         label = "Start Date",
-                        placeholder = "YYYY-MM-DD",
-                        leadingIcon = Icons.Outlined.CalendarToday,
+                        value = startDate,
+                        onDateSelected = { startDate = it; errorText = null },
+                        placeholder = "Pick start",
+                        allowClear = true,
+                        onClear = { startDate = ""; errorText = null },
                         modifier = Modifier.weight(1f),
                         testTag = "pdf_edit_start_date"
                     )
-                    TravelTextField(
-                        value = endDate,
-                        onValueChange = { endDate = it; errorText = null },
+                    TravelDatePickerField(
                         label = "End Date",
-                        placeholder = "YYYY-MM-DD",
+                        value = endDate,
+                        onDateSelected = { endDate = it; errorText = null },
+                        placeholder = "Pick end",
+                        isError = Formatters.isEndDateBeforeStartDate(startDate, endDate),
+                        allowClear = true,
+                        onClear = { endDate = ""; errorText = null },
                         modifier = Modifier.weight(1f),
                         testTag = "pdf_edit_end_date"
                     )
@@ -192,12 +199,13 @@ fun EditDayDateDialog(
                     text = "Assign an exact calendar date for Day $dayNumber, or leave blank if dates are flexible.",
                     style = MaterialTheme.typography.bodySmall.copy(color = SecondaryText)
                 )
-                TravelTextField(
+                TravelDatePickerField(
+                    label = "Day $dayNumber Date",
                     value = dateText,
-                    onValueChange = { dateText = it; errorText = null },
-                    label = "Date (YYYY-MM-DD)",
-                    placeholder = "e.g. 2026-12-20",
-                    leadingIcon = Icons.Outlined.CalendarToday,
+                    onDateSelected = { dateText = it; errorText = null },
+                    placeholder = "Pick date",
+                    allowClear = true,
+                    onClear = { dateText = ""; errorText = null },
                     testTag = "pdf_edit_day_date_input"
                 )
             }
@@ -230,7 +238,9 @@ fun EditExtractedActivityDialog(
     dayNumber: Int,
     availableDays: List<Int>,
     existing: ExtractedActivity?,
-    onLookupCoordinates: (String, (Result<GeocodedLocation>) -> Unit) -> Unit,
+    biasLatitude: Double? = null,
+    biasLongitude: Double? = null,
+    onSearchPlaces: (String, (Result<List<GeocodedLocation>>) -> Unit) -> Unit,
     onDismiss: () -> Unit,
     onSave: (Int, ExtractedActivity) -> Unit
 ) {
@@ -244,7 +254,7 @@ fun EditExtractedActivityDialog(
     var latText by remember { mutableStateOf(existing?.latitude?.toString().orEmpty()) }
     var lonText by remember { mutableStateOf(existing?.longitude?.toString().orEmpty()) }
     var lookupInfo by remember { mutableStateOf<String?>(null) }
-    var isLookingUp by remember { mutableStateOf(false) }
+    var showPlacePicker by remember { mutableStateOf(false) }
     var errorText by remember { mutableStateOf<String?>(null) }
 
     val quickCategories = listOf("sightseeing", "culture", "adventure", "nature", "shopping", "leisure")
@@ -301,24 +311,10 @@ fun EditExtractedActivityDialog(
                     testTag = "pdf_activity_location_input"
                 )
                 SecondaryButton(
-                    text = if (isLookingUp) "Looking up..." else "Resolve Map Pin",
+                    text = "Search & Choose Map Pin",
                     icon = Icons.Outlined.Search,
-                    enabled = !isLookingUp && (location.isNotBlank() || name.isNotBlank()),
-                    onClick = {
-                        val query = location.ifBlank { name }
-                        isLookingUp = true
-                        lookupInfo = null
-                        onLookupCoordinates(query) { res ->
-                            isLookingUp = false
-                            res.onSuccess { geo ->
-                                latText = String.format("%.5f", geo.latitude)
-                                lonText = String.format("%.5f", geo.longitude)
-                                lookupInfo = "Pinned: ${geo.displayName}"
-                            }.onFailure { err ->
-                                lookupInfo = err.message ?: "Location not found — enter manually if needed."
-                            }
-                        }
-                    },
+                    enabled = location.isNotBlank() || name.isNotBlank(),
+                    onClick = { showPlacePicker = true },
                     modifier = Modifier.fillMaxWidth()
                 )
                 if (lookupInfo != null) {
@@ -346,12 +342,11 @@ fun EditExtractedActivityDialog(
                     )
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TravelTextField(
+                    TravelTimePickerField(
+                        label = "Time (optional)",
                         value = startTime,
-                        onValueChange = { startTime = it },
-                        label = "Time (Flexible if empty)",
-                        placeholder = "09:30 AM",
-                        leadingIcon = Icons.Outlined.Schedule,
+                        onTimeSelected = { startTime = it },
+                        placeholder = "Flexible",
                         modifier = Modifier.weight(1f)
                     )
                     TravelTextField(
@@ -426,6 +421,25 @@ fun EditExtractedActivityDialog(
             }
         }
     )
+
+    if (showPlacePicker) {
+        PlaceSearchPickerDialog(
+            title = "Pin Activity Location",
+            initialQuery = location.ifBlank { name },
+            autoSearchOnOpen = (location.isNotBlank() || name.isNotBlank()),
+            biasLatitude = biasLatitude,
+            biasLongitude = biasLongitude,
+            onSearch = onSearchPlaces,
+            onDismiss = { showPlacePicker = false },
+            onPlaceSelected = { geo ->
+                latText = String.format(java.util.Locale.US, "%.5f", geo.latitude)
+                lonText = String.format(java.util.Locale.US, "%.5f", geo.longitude)
+                lookupInfo = "Pinned: ${geo.displayName}"
+                if (location.isBlank()) location = geo.displayName
+                showPlacePicker = false
+            }
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -434,7 +448,9 @@ fun EditExtractedMealDialog(
     dayNumber: Int,
     availableDays: List<Int>,
     existing: ExtractedMeal?,
-    onLookupCoordinates: (String, (Result<GeocodedLocation>) -> Unit) -> Unit,
+    biasLatitude: Double? = null,
+    biasLongitude: Double? = null,
+    onSearchPlaces: (String, (Result<List<GeocodedLocation>>) -> Unit) -> Unit,
     onDismiss: () -> Unit,
     onSave: (Int, ExtractedMeal) -> Unit
 ) {
@@ -453,7 +469,7 @@ fun EditExtractedMealDialog(
     var latText by remember { mutableStateOf(existing?.latitude?.toString().orEmpty()) }
     var lonText by remember { mutableStateOf(existing?.longitude?.toString().orEmpty()) }
     var lookupInfo by remember { mutableStateOf<String?>(null) }
-    var isLookingUp by remember { mutableStateOf(false) }
+    var showPlacePicker by remember { mutableStateOf(false) }
     var errorText by remember { mutableStateOf<String?>(null) }
 
     AlertDialog(
@@ -514,23 +530,10 @@ fun EditExtractedMealDialog(
                     testTag = "pdf_meal_location_input"
                 )
                 SecondaryButton(
-                    text = if (isLookingUp) "Looking up..." else "Resolve Venue Map Pin",
+                    text = "Search & Choose Venue Pin",
                     icon = Icons.Outlined.Search,
-                    enabled = !isLookingUp && location.isNotBlank(),
-                    onClick = {
-                        isLookingUp = true
-                        lookupInfo = null
-                        onLookupCoordinates(location.trim()) { res ->
-                            isLookingUp = false
-                            res.onSuccess { geo ->
-                                latText = String.format("%.5f", geo.latitude)
-                                lonText = String.format("%.5f", geo.longitude)
-                                lookupInfo = "Pinned: ${geo.displayName}"
-                            }.onFailure { err ->
-                                lookupInfo = err.message ?: "Venue not found — optional."
-                            }
-                        }
-                    },
+                    enabled = location.isNotBlank(),
+                    onClick = { showPlacePicker = true },
                     modifier = Modifier.fillMaxWidth()
                 )
                 if (lookupInfo != null) {
@@ -539,12 +542,11 @@ fun EditExtractedMealDialog(
                         style = MaterialTheme.typography.labelSmall.copy(color = PrimaryIndigo)
                     )
                 }
-                TravelTextField(
+                TravelTimePickerField(
+                    label = "Time (optional)",
                     value = time,
-                    onValueChange = { time = it },
-                    label = "Flexible Time (optional)",
-                    placeholder = "01:00 PM",
-                    leadingIcon = Icons.Outlined.Schedule
+                    onTimeSelected = { time = it },
+                    placeholder = "Flexible"
                 )
                 TravelTextField(
                     value = notes,
@@ -589,4 +591,22 @@ fun EditExtractedMealDialog(
             }
         }
     )
+
+    if (showPlacePicker) {
+        PlaceSearchPickerDialog(
+            title = "Pin Venue Location",
+            initialQuery = location,
+            autoSearchOnOpen = location.isNotBlank(),
+            biasLatitude = biasLatitude,
+            biasLongitude = biasLongitude,
+            onSearch = onSearchPlaces,
+            onDismiss = { showPlacePicker = false },
+            onPlaceSelected = { geo ->
+                latText = String.format(java.util.Locale.US, "%.5f", geo.latitude)
+                lonText = String.format(java.util.Locale.US, "%.5f", geo.longitude)
+                lookupInfo = "Pinned: ${geo.displayName}"
+                showPlacePicker = false
+            }
+        )
+    }
 }

@@ -117,6 +117,8 @@ object FirestoreDocumentMappers {
             id = doc.id,
             name = doc.stringField("name"),
             destination = doc.stringField("destination"),
+            destinationLatitude = doc.nullableDoubleField("destinationLatitude"),
+            destinationLongitude = doc.nullableDoubleField("destinationLongitude"),
             description = doc.stringField("description"),
             startDate = doc.stringField("startDate"),
             endDate = doc.stringField("endDate"),

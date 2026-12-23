@@ -52,6 +52,7 @@ import com.example.ui.components.EmptyStateCard
 import com.example.ui.components.PrimaryButton
 import com.example.ui.components.StatusPill
 import com.example.ui.components.TravelCard
+import com.example.ui.components.TravelDatePickerField
 import com.example.ui.components.TravelTextField
 import com.example.ui.theme.CardBackground
 import com.example.ui.theme.DangerRed
@@ -359,11 +360,14 @@ private fun CreateTaskDialog(
                     singleLine = false,
                     maxLines = 3
                 )
-                TravelTextField(
-                    value = dueDate,
-                    onValueChange = { dueDate = it },
+                TravelDatePickerField(
                     label = "Due Date (Optional)",
-                    placeholder = "YYYY-MM-DD"
+                    value = dueDate,
+                    onDateSelected = { dueDate = it },
+                    placeholder = "Pick date",
+                    allowClear = true,
+                    onClear = { dueDate = "" },
+                    testTag = "task_due_date_field"
                 )
                 Text("Assign To", style = MaterialTheme.typography.labelLarge.copy(color = MainText))
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {

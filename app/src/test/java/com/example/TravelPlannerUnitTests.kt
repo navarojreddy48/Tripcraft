@@ -34,15 +34,19 @@ import com.example.data.models.SyncStatusMetadata
 import com.example.data.models.TaskPriority
 import com.example.data.models.TaskStatus
 import com.example.data.models.TravelGroup
+import com.example.data.models.DestinationWeather
 import com.example.data.models.TripBudget
+import com.example.data.models.UpdateGroupRequest
 import com.example.data.models.UpdateItineraryItemRequest
 import com.example.data.models.UserProfile
+import com.example.data.remote.GeocodedLocation
 import com.example.data.remote.WeatherService
 import com.example.utils.Formatters
 import com.example.utils.ReceiptFileHelper
 import com.example.utils.TravelFinanceCalculator
 import com.example.utils.ValidationUtils
 import com.example.viewmodel.GroupDetailViewModel
+import com.example.viewmodel.PdfImportViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -656,6 +660,109 @@ class TravelPlannerUnitTests {
         assertEquals(1, cancelCalls)
     }
 
+    @Test
+    fun dateHelpers_rejectEndDateBeforeStartDateAndFormatUtcDates() {
+        assertTrue(Formatters.isValidIsoDate("2026-12-20"))
+        assertFalse(Formatters.isValidIsoDate("2026-02-30"))
+        assertFalse(Formatters.isValidIsoDate("20-12-2026"))
+        assertTrue(Formatters.isEndDateBeforeStartDate("2026-12-20", "2026-12-19"))
+        assertFalse(Formatters.isEndDateBeforeStartDate("2026-12-20", "2026-12-20"))
+        assertFalse(Formatters.isEndDateBeforeStartDate("2026-12-20", "2026-12-25"))
+
+        val millis = Formatters.isoDateToEpochMillis("2026-12-25")
+        assertNotNull(millis)
+        assertEquals("2026-12-25", Formatters.epochMillisToIsoDate(millis!!))
+
+        assertEquals("09:30 AM", Formatters.formatTime12Hour(9, 30))
+        assertEquals("12:00 AM", Formatters.formatTime12Hour(0, 0))
+        assertEquals("12:15 PM", Formatters.formatTime12Hour(12, 15))
+        assertEquals("06:45 PM", Formatters.formatTime12Hour(18, 45))
+        assertEquals(18 to 45, Formatters.parseTimeToHourMinute("06:45 PM"))
+        assertEquals(9 to 5, Formatters.parseTimeToHourMinute("09:05"))
+    }
+
+    @Test
+    fun pdfStopDistanceGuard_pinsWithin300KmAndMarksFarMatchesForReview() {
+        // Goa destination center (~15.49, 73.82)
+        val goaLat = 15.4909
+        val goaLon = 73.8278
+        val bagaBeach = GeocodedLocation("Baga Beach, Goa, India", 15.5553, 73.7517, name = "Baga Beach", state = "Goa", country = "India")
+        val rajasthanPlace = GeocodedLocation("Gohana, Rajasthan, India", 29.1380, 76.7040, name = "Gohana", state = "Rajasthan", country = "India")
+
+        val (acceptedNear, exceededNear) = PdfImportViewModel.evaluatePdfStopCandidate(bagaBeach, goaLat, goaLon)
+        assertNotNull(acceptedNear)
+        assertFalse(exceededNear)
+
+        val (acceptedFar, exceededFar) = PdfImportViewModel.evaluatePdfStopCandidate(rajasthanPlace, goaLat, goaLon)
+        assertNull(acceptedFar)
+        assertTrue(exceededFar)
+    }
+
+    @Test
+    fun refreshWeather_usesGroupDestinationCoordsAndPromptsWhenMissing() = runTest(testDispatcher) {
+        var capturedLat: Double? = null
+        var capturedLon: Double? = null
+        var weatherCalls = 0
+        val fakeWeather = object : WeatherService() {
+            override suspend fun fetchDestinationWeather(
+                destinationName: String,
+                latitude: Double?,
+                longitude: Double?
+            ): Result<DestinationWeather> {
+                weatherCalls++
+                capturedLat = latitude
+                capturedLon = longitude
+                return Result.success(
+                    DestinationWeather(
+                        locationName = destinationName,
+                        latitude = latitude ?: 0.0,
+                        longitude = longitude ?: 0.0,
+                        currentTempC = 28.0,
+                        conditionLabel = "Clear Sky",
+                        wmoCode = 0,
+                        rainProbabilityPercent = 10,
+                        windSpeedKmh = 8.0,
+                        warningMessage = null,
+                        dailyForecast = emptyList(),
+                        fetchedAtMillis = 1000L
+                    )
+                )
+            }
+        }
+
+        // Trip WITHOUT saved destination coords, even with a mapped itinerary stop: must NOT guess
+        val oldGroupRepo = FakeTravelRepository(
+            group = TravelGroup(id = "g_old", name = "Old Goa Trip", destination = "Goa, India", adminUid = "u1", currentUserRole = "admin"),
+            itineraryItems = listOf(ItineraryItem(id = "i1", dayNumber = 1, title = "Stop", location = "Far Place", latitude = 28.6139, longitude = 77.2090))
+        )
+        val oldVm = GroupDetailViewModel(oldGroupRepo, weatherService = fakeWeather)
+        oldVm.loadGroup("g_old")
+        advanceUntilIdle()
+        assertEquals(0, weatherCalls)
+        assertTrue(oldVm.uiState.value.weatherState.needsDestinationSelection)
+
+        // Trip WITH saved destination coords: must use group coords, NOT itinerary stop coords
+        val newGroupRepo = FakeTravelRepository(
+            group = TravelGroup(
+                id = "g_new",
+                name = "Goa Trip",
+                destination = "Goa, India",
+                destinationLatitude = 15.4909,
+                destinationLongitude = 73.8278,
+                adminUid = "u1",
+                currentUserRole = "admin"
+            ),
+            itineraryItems = listOf(ItineraryItem(id = "i1", dayNumber = 1, title = "Stop", location = "Delhi Stop", latitude = 28.6139, longitude = 77.2090))
+        )
+        val newVm = GroupDetailViewModel(newGroupRepo, weatherService = fakeWeather)
+        newVm.loadGroup("g_new")
+        advanceUntilIdle()
+        assertEquals(1, weatherCalls)
+        assertEquals(15.4909, capturedLat!!, 0.0001)
+        assertEquals(73.8278, capturedLon!!, 0.0001)
+        assertFalse(newVm.uiState.value.weatherState.needsDestinationSelection)
+    }
+
     private class FakeTravelRepository(
         private val group: TravelGroup,
         private val expenses: List<Expense> = emptyList(),
@@ -682,6 +789,7 @@ class TravelPlannerUnitTests {
         override fun observeGroup(groupId: String): Flow<TravelGroup?> = flowOf(group)
         override fun observeGroupMembers(groupId: String): Flow<List<GroupMember>> = flowOf(group.members)
         override suspend fun createGroup(request: CreateGroupRequest): Result<TravelGroup> = Result.success(group)
+        override suspend fun updateGroup(groupId: String, request: UpdateGroupRequest): Result<Unit> = Result.success(Unit)
         override suspend fun joinGroupByInviteCode(inviteCode: String): Result<TravelGroup> = Result.success(group)
         override suspend fun resetInviteCode(groupId: String): Result<String> = Result.success("NEW1234")
         override suspend fun updateMemberRole(groupId: String, targetUserId: String, newRole: GroupRole): Result<Unit> = Result.success(Unit)

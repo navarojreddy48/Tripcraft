@@ -11,6 +11,8 @@ import java.util.UUID
 data class ExtractedTravelPlan(
     val tripName: String? = null,
     val destination: String? = null,
+    val destinationLatitude: Double? = null,
+    val destinationLongitude: Double? = null,
     val startDate: String? = null,
     val endDate: String? = null,
     val currency: String = Formatters.DEFAULT_CURRENCY_CODE,
@@ -26,6 +28,9 @@ data class ExtractedTravelPlan(
     val sourceFileName: String = "",
     val sourcePageCount: Int = 0
 ) {
+    val hasDestinationCoordinates: Boolean
+        get() = destinationLatitude != null && destinationLongitude != null &&
+            destinationLatitude in -90.0..90.0 && destinationLongitude in -180.0..180.0
     val totalActivitiesCount: Int get() = days.sumOf { it.activities.size }
     val totalMealsCount: Int get() = days.sumOf { it.meals.size }
     val totalEstimatedExpensesSum: Double

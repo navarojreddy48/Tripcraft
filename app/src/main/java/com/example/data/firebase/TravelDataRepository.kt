@@ -28,6 +28,7 @@ import com.example.data.models.TaskPriority
 import com.example.data.models.TaskStatus
 import com.example.data.models.TravelGroup
 import com.example.data.models.TripBudget
+import com.example.data.models.UpdateGroupRequest
 import com.example.data.models.UpdateItineraryItemRequest
 import com.example.data.models.UserProfile
 import kotlinx.coroutines.flow.Flow
@@ -55,6 +56,7 @@ interface TravelDataRepository {
     fun observeGroup(groupId: String): Flow<TravelGroup?>
     fun observeGroupMembers(groupId: String): Flow<List<GroupMember>>
     suspend fun createGroup(request: CreateGroupRequest): Result<TravelGroup>
+    suspend fun updateGroup(groupId: String, request: UpdateGroupRequest): Result<Unit>
     suspend fun joinGroupByInviteCode(inviteCode: String): Result<TravelGroup>
     suspend fun resetInviteCode(groupId: String): Result<String>
     suspend fun updateMemberRole(groupId: String, targetUserId: String, newRole: GroupRole): Result<Unit>

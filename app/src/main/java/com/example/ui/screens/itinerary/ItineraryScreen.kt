@@ -81,6 +81,7 @@ import com.example.data.remote.GeocodedLocation
 import com.example.ui.components.BadgeTone
 import com.example.ui.components.EmptyStateCard
 import com.example.ui.components.ErrorBanner
+import com.example.ui.components.PlaceSearchPickerDialog
 import com.example.ui.components.PrimaryButton
 import com.example.ui.components.SecondaryButton
 import com.example.ui.components.SectionHeader
@@ -88,6 +89,7 @@ import com.example.ui.components.SkeletonCardList
 import com.example.ui.components.StatusPill
 import com.example.ui.components.TravelCard
 import com.example.ui.components.TravelTextField
+import com.example.ui.components.TravelTimePickerField
 import com.example.ui.theme.CardBackground
 import com.example.ui.theme.DangerRed
 import com.example.ui.theme.DangerSoft
@@ -207,8 +209,12 @@ fun GroupItinerarySection(
     isBusy: Boolean,
     weatherState: WeatherUiState,
     isOnline: Boolean,
+    destinationName: String = "",
+    destinationLatitude: Double? = null,
+    destinationLongitude: Double? = null,
     onRefreshWeather: () -> Unit,
-    onLookupCoordinates: (String, (Result<GeocodedLocation>) -> Unit) -> Unit,
+    onSearchPlaces: (String, (Result<List<GeocodedLocation>>) -> Unit) -> Unit,
+    onSaveDestination: (GeocodedLocation) -> Unit = {},
     onAddItem: (Int, String, String, String, String, Int, ItineraryItemType, Double?, Double?) -> Unit,
     onUpdateItem: (String, UpdateItineraryItemRequest) -> Unit,
     onUpdateStatus: (ItineraryItem, ItineraryItemStatus) -> Unit,
@@ -216,6 +222,7 @@ fun GroupItinerarySection(
     onImportFromPdf: () -> Unit = {}
 ) {
     val canManage = currentUserRole.canManageItineraryAndMovement()
+    val canChooseDestination = currentUserRole.canCompleteTrip()
     val availableDayNumbers = remember(days) {
         val nums = days.map { it.dayNumber }.distinct().sorted()
         if (nums.isEmpty()) listOf(1) else nums
@@ -226,6 +233,7 @@ fun GroupItinerarySection(
     var showAddDialog by remember { mutableStateOf(false) }
     var addDialogPresetType by remember { mutableStateOf(ItineraryItemType.PLACE) }
     var editingItem by remember { mutableStateOf<ItineraryItem?>(null) }
+    var showDestinationPicker by remember { mutableStateOf(false) }
 
     val activeDay = days.firstOrNull { it.dayNumber == selectedDay }
     val itemsForDay = activeDay?.items ?: emptyList()
@@ -235,6 +243,9 @@ fun GroupItinerarySection(
         DestinationWeatherCard(
             weatherState = weatherState,
             isOnline = isOnline,
+            destinationName = destinationName,
+            canChooseDestination = canChooseDestination,
+            onChooseDestinationClick = { showDestinationPicker = true },
             onRefresh = onRefreshWeather
         )
 
@@ -378,7 +389,9 @@ fun GroupItinerarySection(
             initialType = addDialogPresetType,
             existingItem = null,
             isSubmitting = isBusy,
-            onLookupCoordinates = onLookupCoordinates,
+            biasLatitude = destinationLatitude,
+            biasLongitude = destinationLongitude,
+            onSearchPlaces = onSearchPlaces,
             onDismiss = { showAddDialog = false },
             onSaveNew = { title, desc, loc, time, duration, type, lat, lon ->
                 onAddItem(selectedDay, title, desc, loc, time, duration, type, lat, lon)
@@ -394,12 +407,28 @@ fun GroupItinerarySection(
             initialType = item.parsedType,
             existingItem = item,
             isSubmitting = isBusy,
-            onLookupCoordinates = onLookupCoordinates,
+            biasLatitude = destinationLatitude,
+            biasLongitude = destinationLongitude,
+            onSearchPlaces = onSearchPlaces,
             onDismiss = { editingItem = null },
             onSaveNew = { _, _, _, _, _, _, _, _ -> },
             onSaveEdit = { id, req ->
                 onUpdateItem(id, req)
                 editingItem = null
+            }
+        )
+    }
+
+    if (showDestinationPicker) {
+        PlaceSearchPickerDialog(
+            title = "Choose Trip Destination",
+            initialQuery = destinationName,
+            autoSearchOnOpen = destinationName.isNotBlank(),
+            onSearch = onSearchPlaces,
+            onDismiss = { showDestinationPicker = false },
+            onPlaceSelected = { place ->
+                onSaveDestination(place)
+                showDestinationPicker = false
             }
         )
     }
@@ -409,6 +438,9 @@ fun GroupItinerarySection(
 private fun DestinationWeatherCard(
     weatherState: WeatherUiState,
     isOnline: Boolean,
+    destinationName: String,
+    canChooseDestination: Boolean,
+    onChooseDestinationClick: () -> Unit,
     onRefresh: () -> Unit
 ) {
     TravelCard(modifier = Modifier.testTag("destination_weather_card")) {
@@ -598,6 +630,32 @@ private fun DestinationWeatherCard(
                         }
                     }
                 }
+            }
+        } else if (weatherState.needsDestinationSelection) {
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = if (destinationName.isNotBlank()) {
+                    "No exact coordinates saved for \"$destinationName\" yet. Choose the destination from search results to load weather."
+                } else {
+                    "Choose the trip destination from search results to load live weather."
+                },
+                style = MaterialTheme.typography.bodySmall.copy(color = SecondaryText)
+            )
+            if (canChooseDestination) {
+                Spacer(Modifier.height(10.dp))
+                SecondaryButton(
+                    text = "Choose Destination",
+                    icon = Icons.Outlined.LocationOn,
+                    onClick = onChooseDestinationClick,
+                    modifier = Modifier.fillMaxWidth(),
+                    testTag = "choose_destination_weather_button"
+                )
+            } else {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "Ask the group Admin to select the destination location.",
+                    style = MaterialTheme.typography.labelSmall.copy(color = PrimaryIndigo)
+                )
             }
         } else if (weatherState.errorMessage != null) {
             Spacer(Modifier.height(8.dp))
@@ -821,7 +879,9 @@ private fun ItineraryItemEditorDialog(
     initialType: ItineraryItemType,
     existingItem: ItineraryItem?,
     isSubmitting: Boolean,
-    onLookupCoordinates: (String, (Result<GeocodedLocation>) -> Unit) -> Unit,
+    biasLatitude: Double?,
+    biasLongitude: Double?,
+    onSearchPlaces: (String, (Result<List<GeocodedLocation>>) -> Unit) -> Unit,
     onDismiss: () -> Unit,
     onSaveNew: (String, String, String, String, Int, ItineraryItemType, Double?, Double?) -> Unit,
     onSaveEdit: (String, UpdateItineraryItemRequest) -> Unit
@@ -835,7 +895,7 @@ private fun ItineraryItemEditorDialog(
     var latText by remember { mutableStateOf(existingItem?.latitude?.toString().orEmpty()) }
     var lonText by remember { mutableStateOf(existingItem?.longitude?.toString().orEmpty()) }
     var lookupInfo by remember { mutableStateOf<String?>(null) }
-    var isLookingUp by remember { mutableStateOf(false) }
+    var showPlacePicker by remember { mutableStateOf(false) }
     var errorText by remember { mutableStateOf<String?>(null) }
 
     AlertDialog(
@@ -889,24 +949,10 @@ private fun ItineraryItemEditorDialog(
                     leadingIcon = Icons.Outlined.LocationOn
                 )
                 SecondaryButton(
-                    text = if (isLookingUp) "Looking up..." else "Lookup Map Coordinates",
+                    text = "Search & Choose Pin",
                     icon = Icons.Outlined.Search,
-                    enabled = !isLookingUp && (location.isNotBlank() || title.isNotBlank()),
-                    onClick = {
-                        val query = location.ifBlank { title }
-                        isLookingUp = true
-                        lookupInfo = null
-                        onLookupCoordinates(query) { result ->
-                            isLookingUp = false
-                            result.onSuccess { geo ->
-                                latText = String.format("%.5f", geo.latitude)
-                                lonText = String.format("%.5f", geo.longitude)
-                                lookupInfo = "Pinned: ${geo.displayName}"
-                            }.onFailure { err ->
-                                lookupInfo = err.message ?: "Location not found."
-                            }
-                        }
-                    },
+                    enabled = location.isNotBlank() || title.isNotBlank(),
+                    onClick = { showPlacePicker = true },
                     modifier = Modifier.fillMaxWidth()
                 )
                 if (lookupInfo != null) {
@@ -934,12 +980,11 @@ private fun ItineraryItemEditorDialog(
                     )
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TravelTextField(
+                    TravelTimePickerField(
+                        label = "Time (optional)",
                         value = startTime,
-                        onValueChange = { startTime = it },
-                        label = "Flexible Time",
-                        placeholder = "09:30 AM",
-                        leadingIcon = Icons.Outlined.Schedule,
+                        onTimeSelected = { startTime = it },
+                        placeholder = "Flexible",
                         modifier = Modifier.weight(1f),
                         testTag = "itinerary_time_input"
                     )
@@ -1001,4 +1046,23 @@ private fun ItineraryItemEditorDialog(
             }
         }
     )
+
+    if (showPlacePicker) {
+        PlaceSearchPickerDialog(
+            title = "Pin Stop Location",
+            initialQuery = location.ifBlank { title },
+            autoSearchOnOpen = (location.isNotBlank() || title.isNotBlank()),
+            biasLatitude = biasLatitude,
+            biasLongitude = biasLongitude,
+            onSearch = onSearchPlaces,
+            onDismiss = { showPlacePicker = false },
+            onPlaceSelected = { geo ->
+                latText = String.format(java.util.Locale.US, "%.5f", geo.latitude)
+                lonText = String.format(java.util.Locale.US, "%.5f", geo.longitude)
+                lookupInfo = "Pinned: ${geo.displayName}"
+                if (location.isBlank()) location = geo.displayName
+                showPlacePicker = false
+            }
+        )
+    }
 }

@@ -1542,3 +1542,104 @@ test("Pending settlement cancellation by creator only and cross-member notificat
     })
   );
 });
+
+test("Group destination coordinates are optional, validated, admin-only, and blocked on join", async () => {
+  await seedGroupWithMembers("grp_dest_coords", false);
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const coAdminDb = testEnv.authenticatedContext(COADMIN_UID).firestore();
+  const outsiderDb = testEnv.authenticatedContext(OUTSIDER_UID).firestore();
+  const now = pastDate();
+
+  // Admin can save valid destination coordinates
+  await assertSucceeds(
+    adminDb.collection("groups").doc("grp_dest_coords").update({
+      destination: "Goa, India",
+      destinationLatitude: 15.4909,
+      destinationLongitude: 73.8278,
+      updatedAt: now,
+    })
+  );
+
+  // Admin can clear coordinates to null
+  await assertSucceeds(
+    adminDb.collection("groups").doc("grp_dest_coords").update({
+      destinationLatitude: null,
+      destinationLongitude: null,
+      updatedAt: pastDate(500),
+    })
+  );
+
+  // Out-of-range coordinates rejected
+  await assertFails(
+    adminDb.collection("groups").doc("grp_dest_coords").update({
+      destinationLatitude: 95.0,
+      destinationLongitude: 73.8278,
+      updatedAt: pastDate(400),
+    })
+  );
+  await assertFails(
+    adminDb.collection("groups").doc("grp_dest_coords").update({
+      destinationLatitude: 15.4909,
+      destinationLongitude: 190.0,
+      updatedAt: pastDate(400),
+    })
+  );
+
+  // Co-admin cannot update destination coordinates
+  await assertFails(
+    coAdminDb.collection("groups").doc("grp_dest_coords").update({
+      destinationLatitude: 15.4909,
+      destinationLongitude: 73.8278,
+      updatedAt: pastDate(300),
+    })
+  );
+
+  // Outsider joining cannot modify destination coordinates
+  await assertFails(
+    outsiderDb.collection("groups").doc("grp_dest_coords").update({
+      memberUids: [ADMIN_UID, COADMIN_UID, MEMBER_UID, OUTSIDER_UID],
+      lastJoinCode: "KYOTO1",
+      destinationLatitude: 10.0,
+      updatedAt: pastDate(200),
+    })
+  );
+
+  // Admin can create a group with destination coordinates in a batch
+  const batch = adminDb.batch();
+  const groupRef = adminDb.collection("groups").doc("grp_with_coords");
+  batch.set(groupRef, {
+    name: "Goa Retreat",
+    destination: "Goa, India",
+    destinationLatitude: 15.4909,
+    destinationLongitude: 73.8278,
+    description: "Beach trip",
+    startDate: "2026-12-20",
+    endDate: "2026-12-25",
+    inviteCode: "GOA999",
+    currency: "INR",
+    status: "active",
+    adminUid: ADMIN_UID,
+    autoApproveExpenses: false,
+    memberUids: [ADMIN_UID],
+    coAdminUids: [],
+    totalExpenses: 0,
+    pendingApprovalsCount: 0,
+    createdAt: now,
+    updatedAt: now,
+  });
+  batch.set(adminDb.collection("inviteCodes").doc("GOA999"), {
+    groupId: "grp_with_coords",
+    adminUid: ADMIN_UID,
+    createdAt: now,
+  });
+  batch.set(groupRef.collection("members").doc(ADMIN_UID), {
+    userId: ADMIN_UID,
+    name: "Alice",
+    email: "alice@example.com",
+    role: "admin",
+    createdAt: now,
+    updatedAt: now,
+  });
+  await assertSucceeds(batch.commit());
+});
+

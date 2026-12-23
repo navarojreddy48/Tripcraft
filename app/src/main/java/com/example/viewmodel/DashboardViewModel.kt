@@ -13,6 +13,8 @@ import com.example.data.models.ExpenseStatus
 import com.example.data.models.SyncStatusMetadata
 import com.example.data.models.TravelGroup
 import com.example.data.models.UserProfile
+import com.example.data.remote.GeocodedLocation
+import com.example.data.remote.WeatherService
 import com.example.utils.Formatters
 import com.example.utils.NetworkMonitor
 import com.example.utils.TravelFinanceCalculator
@@ -77,7 +79,8 @@ data class DashboardUiState(
 class DashboardViewModel(
     private val repository: TravelDataRepository,
     private val networkMonitor: NetworkMonitor? = null,
-    private val notificationPrefsFlow: Flow<NotificationPreferences> = flowOf(NotificationPreferences())
+    private val notificationPrefsFlow: Flow<NotificationPreferences> = flowOf(NotificationPreferences()),
+    private val weatherService: WeatherService? = null
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(DashboardUiState())
@@ -235,16 +238,33 @@ class DashboardViewModel(
         _refreshTrigger.value += 1
     }
 
+    fun searchPlaces(query: String, onResult: (Result<List<GeocodedLocation>>) -> Unit) {
+        val service = weatherService
+        if (service == null) {
+            onResult(Result.failure(IllegalStateException("Place search is unavailable right now.")))
+            return
+        }
+        viewModelScope.launch {
+            onResult(service.searchPlaces(query))
+        }
+    }
+
     fun createGroup(
         name: String,
         destination: String,
         startDate: String,
         endDate: String,
         description: String,
+        destinationLatitude: Double? = null,
+        destinationLongitude: Double? = null,
         onCreated: (TravelGroup) -> Unit = {}
     ) {
         if (name.isBlank() || destination.isBlank() || startDate.isBlank() || endDate.isBlank()) {
             _uiState.update { it.copy(errorMessage = "Please fill in group name, destination, and travel dates.") }
+            return
+        }
+        if (Formatters.isEndDateBeforeStartDate(startDate, endDate)) {
+            _uiState.update { it.copy(errorMessage = "End date cannot be earlier than start date.") }
             return
         }
         viewModelScope.launch {
@@ -256,7 +276,9 @@ class DashboardViewModel(
                     startDate = startDate.trim(),
                     endDate = endDate.trim(),
                     description = description.trim(),
-                    currency = Formatters.DEFAULT_CURRENCY_CODE
+                    currency = Formatters.DEFAULT_CURRENCY_CODE,
+                    destinationLatitude = destinationLatitude,
+                    destinationLongitude = destinationLongitude
                 )
             )
             result.onSuccess { created ->

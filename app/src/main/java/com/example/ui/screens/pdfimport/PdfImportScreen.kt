@@ -142,7 +142,18 @@ fun PdfImportScreen(
                             onCaptureUndoCheckpoint = viewModel::captureUndoCheckpoint,
                             onUndoEdit = viewModel::undoLastEdit,
                             onResetToOriginal = viewModel::resetToExtractedOriginal,
-                            onEditTripMetadata = viewModel::updateTripMetadata,
+                            onEditTripMetadata = { name, dest, start, end, budget, recordUndo, lat, lon ->
+                                viewModel.updateTripMetadata(
+                                    tripName = name,
+                                    destination = dest,
+                                    startDate = start,
+                                    endDate = end,
+                                    estimatedBudgetText = budget,
+                                    recordUndo = recordUndo,
+                                    destinationLatitude = lat,
+                                    destinationLongitude = lon
+                                )
+                            },
                             onAddDay = viewModel::addDay,
                             onEditDayDate = viewModel::updateDayDate,
                             onRemoveDay = viewModel::removeDay,
@@ -178,7 +189,7 @@ fun PdfImportScreen(
                             onToggleIncludeTransport = viewModel::setIncludeTransportationAsStops,
                             onToggleTransferBudget = viewModel::setTransferEstimatedBudget,
                             onResolveAllCoordinates = viewModel::resolveLocationsToCoordinates,
-                            onLookupSingleCoordinate = viewModel::lookupSingleCoordinate,
+                            onSearchPlaces = viewModel::searchPlacesForPdf,
                             onChooseAnotherPdf = viewModel::resetFlow,
                             onProceedToGroupSelection = { viewModel.goToStep(PdfImportStep.SELECT_GROUP) }
                         )
