@@ -1,0 +1,57 @@
+<resources>
+    <string name="app_name">Travel Planner</string>
+    <string name="app_tagline">Plan trips, split expenses, travel together</string>
+
+    <!-- Navigation -->
+    <string name="nav_home">Home</string>
+    <string name="nav_groups">Groups</string>
+    <string name="nav_expenses">Expenses</string>
+    <string name="nav_itinerary">Itinerary</string>
+    <string name="nav_profile">Profile</string>
+    <string name="nav_notifications">Notifications</string>
+    <string name="nav_back">Navigate back</string>
+
+    <!-- Auth -->
+    <string name="auth_welcome_back">Welcome back</string>
+    <string name="auth_login_subtitle">Sign in to sync your trips, expenses, and itineraries</string>
+    <string name="auth_create_account">Create account</string>
+    <string name="auth_register_subtitle">Join your existing Travel Planner workspace on mobile</string>
+    <string name="auth_forgot_password">Forgot password?</string>
+    <string name="auth_forgot_subtitle">Enter your account email and we will request a reset link from your backend</string>
+    <string name="auth_sign_in">Sign In</string>
+    <string name="auth_sign_up">Create Account</string>
+    <string name="auth_send_reset">Send Reset Link</string>
+    <string name="auth_email_label">Email address</string>
+    <string name="auth_password_label">Password</string>
+    <string name="auth_confirm_password_label">Confirm password</string>
+    <string name="auth_full_name_label">Full name</string>
+    <string name="auth_server_config">Backend Server URL</string>
+
+    <!-- Common -->
+    <string name="action_retry">Retry</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_save">Save</string>
+    <string name="action_create">Create</string>
+    <string name="action_join">Join</string>
+    <string name="action_logout">Sign Out</string>
+    <string name="action_close">Close</string>
+
+    <!-- Dashboard -->
+    <string name="dashboard_quick_actions">Quick Actions</string>
+    <string name="dashboard_create_group">Create Group</string>
+    <string name="dashboard_join_group">Join Group</string>
+    <string name="dashboard_add_expense">Add Expense</string>
+    <string name="dashboard_view_itinerary">View Itinerary</string>
+    <string name="dashboard_active_groups">Active Travel Groups</string>
+    <string name="dashboard_upcoming_trips">Upcoming Trips</string>
+    <string name="dashboard_recent_activity">Recent Activity</string>
+    <string name="dashboard_pending_approvals">Pending Expense Approvals</string>
+
+    <!-- Errors & Validation -->
+    <string name="error_invalid_email">Please enter a valid email address.</string>
+    <string name="error_password_short">Password must be at least 6 characters.</string>
+    <string name="error_password_mismatch">Passwords do not match.</string>
+    <string name="error_name_required">Full name is required.</string>
+    <string name="error_network_unavailable">Unable to reach your Flask server. Check your connection or Server URL.</string>
+    <string name="error_session_expired">Your session expired. Please sign in again.</string>
+</resources>

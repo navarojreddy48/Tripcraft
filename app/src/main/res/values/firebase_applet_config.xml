@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<resources>
+    <string name="firestore_database_id" translatable="false">ai-studio-android-travelpl-dfbf964c-bb38-42f3-a544-9c2188575a8d</string>
+    <string name="recaptcha_site_key" translatable="false">6LeSjkcuAAAAAH5e4eXs1aZ9gTk4b3e9Q_EhFrvU</string>
+</resources>

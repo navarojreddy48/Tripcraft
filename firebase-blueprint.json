@@ -1,0 +1,277 @@
+{
+  "entities": {
+    "UserProfileDoc": {
+      "title": "UserProfileDoc",
+      "description": "Private user account profile scoped strictly to the authenticated user.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "name": { "type": "string" },
+        "email": { "type": "string" },
+        "phone": { "type": "string" },
+        "avatarUrl": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp via FieldValue.serverTimestamp()" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp via FieldValue.serverTimestamp()" }
+      },
+      "required": ["userId", "name", "email", "createdAt", "updatedAt"]
+    },
+    "InviteCodeDoc": {
+      "title": "InviteCodeDoc",
+      "description": "Lookup record resolving a group invitation code to its group ID.",
+      "type": "object",
+      "properties": {
+        "groupId": { "type": "string" },
+        "adminUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["groupId", "adminUid", "createdAt"]
+    },
+    "TravelGroupDoc": {
+      "title": "TravelGroupDoc",
+      "description": "Collaborative travel group document with bounded member and co-admin UID lists.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "destination": { "type": "string" },
+        "description": { "type": "string" },
+        "startDate": { "type": "string" },
+        "endDate": { "type": "string" },
+        "inviteCode": { "type": "string" },
+        "currency": { "type": "string" },
+        "adminUid": { "type": "string" },
+        "autoApproveExpenses": { "type": "boolean" },
+        "memberUids": { "type": "array" },
+        "coAdminUids": { "type": "array" },
+        "totalExpenses": { "type": "number" },
+        "pendingApprovalsCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "destination", "description", "startDate", "endDate", "inviteCode", "currency", "adminUid", "autoApproveExpenses", "memberUids", "coAdminUids", "totalExpenses", "pendingApprovalsCount", "createdAt", "updatedAt"]
+    },
+    "GroupMemberDoc": {
+      "title": "GroupMemberDoc",
+      "description": "Member entry inside a travel group with role and denormalized memberUids.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "name": { "type": "string" },
+        "email": { "type": "string" },
+        "avatarUrl": { "type": "string" },
+        "role": { "type": "string", "enum": ["admin", "co-admin", "member"] },
+        "memberUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "name", "email", "role", "memberUids", "createdAt", "updatedAt"]
+    },
+    "ExpenseDoc": {
+      "title": "ExpenseDoc",
+      "description": "Shared group expense with verification status and equal split members.",
+      "type": "object",
+      "properties": {
+        "groupId": { "type": "string" },
+        "groupName": { "type": "string" },
+        "description": { "type": "string" },
+        "amount": { "type": "number" },
+        "category": { "type": "string", "enum": ["Food", "Transportation", "Accommodation", "Shopping", "Activities", "Other"] },
+        "paidById": { "type": "string" },
+        "paidByName": { "type": "string" },
+        "splitBetween": { "type": "array" },
+        "perPersonShare": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "rejectionReason": { "type": "string" },
+        "createdByUid": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["groupId", "groupName", "description", "amount", "category", "paidById", "paidByName", "splitBetween", "perPersonShare", "status", "createdByUid", "memberUids", "createdAt", "updatedAt"]
+    },
+    "SettlementDoc": {
+      "title": "SettlementDoc",
+      "description": "Member-to-member settlement record with terminal confirmation state.",
+      "type": "object",
+      "properties": {
+        "groupId": { "type": "string" },
+        "fromUserId": { "type": "string" },
+        "fromUserName": { "type": "string" },
+        "toUserId": { "type": "string" },
+        "toUserName": { "type": "string" },
+        "amount": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "completed"] },
+        "note": { "type": "string" },
+        "createdByUid": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "confirmedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["groupId", "fromUserId", "fromUserName", "toUserId", "toUserName", "amount", "status", "createdByUid", "memberUids", "createdAt", "updatedAt"]
+    },
+    "ItineraryItemDoc": {
+      "title": "ItineraryItemDoc",
+      "description": "Day-wise place or flexible meal stop managed by Admin and Co-admin.",
+      "type": "object",
+      "properties": {
+        "dayNumber": { "type": "integer" },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "location": { "type": "string" },
+        "startTime": { "type": "string" },
+        "durationMinutes": { "type": "integer" },
+        "type": { "type": "string", "enum": ["place", "breakfast", "lunch", "dinner"] },
+        "status": { "type": "string", "enum": ["planned", "completed", "skipped"] },
+        "order": { "type": "integer" },
+        "memberUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["dayNumber", "title", "description", "location", "startTime", "durationMinutes", "type", "status", "order", "memberUids", "createdAt", "updatedAt"]
+    },
+    "MovementDoc": {
+      "title": "MovementDoc",
+      "description": "Group movement transit record managed by Admin and Co-admin.",
+      "type": "object",
+      "properties": {
+        "groupId": { "type": "string" },
+        "origin": { "type": "string" },
+        "destination": { "type": "string" },
+        "status": { "type": "string", "enum": ["ongoing", "completed"] },
+        "startedByUid": { "type": "string" },
+        "startedByName": { "type": "string" },
+        "notes": { "type": "string" },
+        "originItineraryItemId": { "type": "string" },
+        "destinationItineraryItemId": { "type": "string" },
+        "itineraryDay": { "type": "integer" },
+        "destinationTitle": { "type": "string" },
+        "destinationPlannedTime": { "type": "string" },
+        "estimatedDistanceKm": { "type": "number" },
+        "estimatedDurationMinutes": { "type": "integer" },
+        "originLatitude": { "type": "number" },
+        "originLongitude": { "type": "number" },
+        "destinationLatitude": { "type": "number" },
+        "destinationLongitude": { "type": "number" },
+        "memberUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "endedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["groupId", "origin", "destination", "status", "startedByUid", "startedByName", "memberUids", "createdAt", "updatedAt"]
+    },
+    "ChatMessageDoc": {
+      "title": "ChatMessageDoc",
+      "description": "Immutable group chat message.",
+      "type": "object",
+      "properties": {
+        "groupId": { "type": "string" },
+        "senderId": { "type": "string" },
+        "senderName": { "type": "string" },
+        "content": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["groupId", "senderId", "senderName", "content", "memberUids", "createdAt"]
+    },
+    "PollDoc": {
+      "title": "PollDoc",
+      "description": "Group voting poll with embedded options and voter tracking.",
+      "type": "object",
+      "properties": {
+        "groupId": { "type": "string" },
+        "question": { "type": "string" },
+        "status": { "type": "string", "enum": ["open", "closed"] },
+        "allowMultiple": { "type": "boolean" },
+        "createdByUid": { "type": "string" },
+        "createdByName": { "type": "string" },
+        "options": { "type": "array" },
+        "voterUids": { "type": "array" },
+        "memberUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["groupId", "question", "status", "allowMultiple", "createdByUid", "createdByName", "options", "voterUids", "memberUids", "createdAt", "updatedAt"]
+    },
+    "ActivityDoc": {
+      "title": "ActivityDoc",
+      "description": "Append-only group activity timeline record.",
+      "type": "object",
+      "properties": {
+        "groupId": { "type": "string" },
+        "groupName": { "type": "string" },
+        "type": { "type": "string" },
+        "userId": { "type": "string" },
+        "userName": { "type": "string" },
+        "description": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["groupId", "groupName", "type", "userId", "userName", "description", "memberUids", "createdAt"]
+    },
+    "NotificationDoc": {
+      "title": "NotificationDoc",
+      "description": "User-scoped notification entry.",
+      "type": "object",
+      "properties": {
+        "type": { "type": "string" },
+        "title": { "type": "string" },
+        "message": { "type": "string" },
+        "groupId": { "type": "string" },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["type", "title", "message", "read", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfileDoc" },
+      "description": "Private user profile document."
+    },
+    "/users/{userId}/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/NotificationDoc" },
+      "description": "User-owned notifications subcollection."
+    },
+    "/inviteCodes/{inviteCode}": {
+      "schema": { "$ref": "#/entities/InviteCodeDoc" },
+      "description": "Invite code to group ID lookup records."
+    },
+    "/groups/{groupId}": {
+      "schema": { "$ref": "#/entities/TravelGroupDoc" },
+      "description": "Travel group root documents."
+    },
+    "/groups/{groupId}/members/{memberUid}": {
+      "schema": { "$ref": "#/entities/GroupMemberDoc" },
+      "description": "Members and roles within a travel group."
+    },
+    "/groups/{groupId}/expenses/{expenseId}": {
+      "schema": { "$ref": "#/entities/ExpenseDoc" },
+      "description": "Expenses logged within a travel group."
+    },
+    "/groups/{groupId}/settlements/{settlementId}": {
+      "schema": { "$ref": "#/entities/SettlementDoc" },
+      "description": "Settlement records within a travel group."
+    },
+    "/groups/{groupId}/itinerary/{itemId}": {
+      "schema": { "$ref": "#/entities/ItineraryItemDoc" },
+      "description": "Day-wise itinerary stops and flexible meals."
+    },
+    "/groups/{groupId}/movements/{movementId}": {
+      "schema": { "$ref": "#/entities/MovementDoc" },
+      "description": "Ongoing and historical transit legs for a group."
+    },
+    "/groups/{groupId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessageDoc" },
+      "description": "Real-time group chat messages."
+    },
+    "/groups/{groupId}/polls/{pollId}": {
+      "schema": { "$ref": "#/entities/PollDoc" },
+      "description": "Group voting polls."
+    },
+    "/groups/{groupId}/activities/{activityId}": {
+      "schema": { "$ref": "#/entities/ActivityDoc" },
+      "description": "Chronological activity timeline entries."
+    }
+  }
+}

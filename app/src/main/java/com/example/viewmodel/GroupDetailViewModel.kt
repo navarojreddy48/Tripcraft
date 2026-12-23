@@ -1,0 +1,1232 @@
+package com.example.viewmodel
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.firebase.OperationType
+import com.example.data.firebase.TravelDataRepository
+import com.example.data.firebase.handleFirestoreError
+import com.example.data.models.ActivityLog
+import com.example.data.models.AnnouncementPriority
+import com.example.data.models.BudgetSummary
+import com.example.data.models.ChatMessage
+import com.example.data.models.CreateExpenseRequest
+import com.example.data.models.CreateItineraryItemRequest
+import com.example.data.models.CreateSettlementRequest
+import com.example.data.models.DestinationWeather
+import com.example.data.models.EmergencyContact
+import com.example.data.models.Expense
+import com.example.data.models.ExpenseCategory
+import com.example.data.models.ExpenseComment
+import com.example.data.models.ExpenseReceipt
+import com.example.data.models.GroupAnalytics
+import com.example.data.models.GroupAnnouncement
+import com.example.data.models.GroupMember
+import com.example.data.models.GroupRole
+import com.example.data.models.GroupTask
+import com.example.data.models.ItineraryDay
+import com.example.data.models.ItineraryItem
+import com.example.data.models.ItineraryItemStatus
+import com.example.data.models.ItineraryItemType
+import com.example.data.models.MemberBalance
+import com.example.data.models.MovementRecord
+import com.example.data.models.Poll
+import com.example.data.models.PollResultsVisibility
+import com.example.data.models.ReceiptAttachmentDraft
+import com.example.data.models.Settlement
+import com.example.data.models.SettlementSuggestion
+import com.example.data.models.StartMovementRequest
+import com.example.data.models.SyncStatusMetadata
+import com.example.data.models.TaskPriority
+import com.example.data.models.TaskStatus
+import com.example.data.models.TravelGroup
+import com.example.data.models.TripBudget
+import com.example.data.models.UpdateItineraryItemRequest
+import com.example.data.remote.GeocodedLocation
+import com.example.data.remote.WeatherService
+import com.example.utils.Formatters
+import com.example.utils.LinkedItineraryState
+import com.example.utils.MovementItineraryPlanner
+import com.example.utils.NetworkMonitor
+import com.example.utils.TravelFinanceCalculator
+import com.google.firebase.firestore.FirebaseFirestoreException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.shareIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+data class WeatherUiState(
+    val isLoading: Boolean = false,
+    val weather: DestinationWeather? = null,
+    val errorMessage: String? = null
+)
+
+data class GroupDetailUiState(
+    val groupId: String = "",
+    val isLoading: Boolean = true,
+    val isBusy: Boolean = false,
+    val isSubmittingExpense: Boolean = false,
+    val group: TravelGroup? = null,
+    val members: List<GroupMember> = emptyList(),
+    val expenses: List<Expense> = emptyList(),
+    val balances: List<MemberBalance> = emptyList(),
+    val settlementSuggestions: List<SettlementSuggestion> = emptyList(),
+    val settlements: List<Settlement> = emptyList(),
+    val confirmingSettlementIds: Set<String> = emptySet(),
+    val itineraryDays: List<ItineraryDay> = emptyList(),
+    val activeMovement: MovementRecord? = null,
+    val movementHistory: List<MovementRecord> = emptyList(),
+    val chatMessages: List<ChatMessage> = emptyList(),
+    val polls: List<Poll> = emptyList(),
+    val analytics: GroupAnalytics? = null,
+    val activities: List<ActivityLog> = emptyList(),
+    val tripBudget: TripBudget? = null,
+    val budgetSummary: BudgetSummary = BudgetSummary(),
+    val announcements: List<GroupAnnouncement> = emptyList(),
+    val tasks: List<GroupTask> = emptyList(),
+    val emergencyContacts: List<EmergencyContact> = emptyList(),
+    val weatherState: WeatherUiState = WeatherUiState(),
+    val activeReceipt: ExpenseReceipt? = null,
+    val activeReceiptExpense: Expense? = null,
+    val isLoadingReceipt: Boolean = false,
+    val activeCommentsExpense: Expense? = null,
+    val activeExpenseComments: List<ExpenseComment> = emptyList(),
+    val isOnline: Boolean = true,
+    val syncStatus: SyncStatusMetadata = SyncStatusMetadata(),
+    val errorMessage: String? = null,
+    val successMessage: String? = null
+) {
+    val currentUserRole: GroupRole
+        get() = group?.parsedUserRole ?: GroupRole.MEMBER
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class GroupDetailViewModel(
+    private val repository: TravelDataRepository,
+    private val weatherService: WeatherService = WeatherService(),
+    private val networkMonitor: NetworkMonitor? = null
+) : ViewModel() {
+
+    private val _uiState = MutableStateFlow(GroupDetailUiState())
+    val uiState: StateFlow<GroupDetailUiState> = _uiState.asStateFlow()
+
+    private var groupObservationJob: Job? = null
+    private var commentsObservationJob: Job? = null
+    private var lastWeatherQueryKey: String = ""
+    private val autoClosedPollIds = mutableSetOf<String>()
+
+    init {
+        networkMonitor?.let { monitor ->
+            viewModelScope.launch {
+                monitor.isOnline.collect { online ->
+                    _uiState.update { it.copy(isOnline = online) }
+                }
+            }
+        }
+        viewModelScope.launch {
+            repository.syncStatus.collect { sync ->
+                _uiState.update { it.copy(syncStatus = sync) }
+            }
+        }
+    }
+
+    fun loadGroup(groupId: String) {
+        if (groupId.isBlank()) return
+        val isNewGroup = _uiState.value.groupId != groupId
+        if (isNewGroup) {
+            lastWeatherQueryKey = ""
+            autoClosedPollIds.clear()
+            commentsObservationJob?.cancel()
+        }
+        _uiState.update {
+            if (!isNewGroup && it.group != null) {
+                it.copy(errorMessage = null, successMessage = null)
+            } else {
+                GroupDetailUiState(
+                    groupId = groupId,
+                    isLoading = true,
+                    isOnline = it.isOnline,
+                    syncStatus = it.syncStatus
+                )
+            }
+        }
+        startObservingGroup(groupId)
+    }
+
+    fun refreshGroupData(groupId: String = _uiState.value.groupId) {
+        if (groupId.isBlank()) return
+        _uiState.update { it.copy(errorMessage = null) }
+        startObservingGroup(groupId)
+        refreshWeather(force = true)
+    }
+
+    private fun startObservingGroup(groupId: String) {
+        groupObservationJob?.cancel()
+        groupObservationJob = viewModelScope.launch {
+            val sharedGroupFlow = repository.observeGroup(groupId)
+                .safeCatch("groups/$groupId", null, isSubcollection = false)
+                .shareIn(this, SharingStarted.Eagerly, replay = 1)
+
+            // Attach subcollection listeners only once parent group read access is confirmed.
+            // Using distinctUntilChanged on (group != null) guarantees normal group field updates
+            // (like totalExpenses) never restart the 12 subcollection listeners.
+            val subcollectionsFlow = sharedGroupFlow
+                .map { it != null }
+                .distinctUntilChanged()
+                .flatMapLatest { hasGroupAccess ->
+                    if (!hasGroupAccess) {
+                        flowOf(
+                            Triple(
+                                CoreSubcollectionSnapshot(emptyList(), emptyList(), emptyList()),
+                                SecondaryGroupSnapshot(emptyList(), emptyList(), emptyList(), emptyList(), emptyList()),
+                                EnhancedGroupSnapshot(null, emptyList(), emptyList(), emptyList())
+                            )
+                        )
+                    } else {
+                        val coreSubsFlow = combine(
+                            repository.observeGroupMembers(groupId).safeCatch("groups/$groupId/members", emptyList()),
+                            repository.observeGroupExpenses(groupId).safeCatch("groups/$groupId/expenses", emptyList()),
+                            repository.observeGroupSettlements(groupId).safeCatch("groups/$groupId/settlements", emptyList())
+                        ) { members, expenses, settlements ->
+                            CoreSubcollectionSnapshot(members, expenses, settlements)
+                        }
+
+                        val secondaryFlow = combine(
+                            repository.observeGroupItinerary(groupId).safeCatch("groups/$groupId/itinerary", emptyList()),
+                            repository.observeGroupMovements(groupId).safeCatch("groups/$groupId/movements", emptyList()),
+                            repository.observeGroupChatMessages(groupId).safeCatch("groups/$groupId/messages", emptyList()),
+                            repository.observeGroupPolls(groupId).safeCatch("groups/$groupId/polls", emptyList()),
+                            repository.observeGroupActivities(groupId).safeCatch("groups/$groupId/activities", emptyList())
+                        ) { itinerary, movements, chat, polls, activities ->
+                            SecondaryGroupSnapshot(itinerary, movements, chat, polls, activities)
+                        }
+
+                        val enhancedFlow = combine(
+                            repository.observeGroupBudget(groupId).safeCatch("groups/$groupId/budgets/summary", null),
+                            repository.observeGroupAnnouncements(groupId).safeCatch("groups/$groupId/announcements", emptyList()),
+                            repository.observeGroupTasks(groupId).safeCatch("groups/$groupId/tasks", emptyList()),
+                            repository.observeGroupEmergencyContacts(groupId).safeCatch("groups/$groupId/emergencyContacts", emptyList())
+                        ) { budget, announcements, tasks, emergencyContacts ->
+                            EnhancedGroupSnapshot(budget, announcements, tasks, emergencyContacts)
+                        }
+
+                        combine(coreSubsFlow, secondaryFlow, enhancedFlow) { coreSubs, sec, enh ->
+                            Triple(coreSubs, sec, enh)
+                        }
+                    }
+                }
+
+            combine(sharedGroupFlow, subcollectionsFlow) { group, (coreSubs, sec, enh) ->
+                Pair(
+                    CoreGroupSnapshot(group, coreSubs.members, coreSubs.expenses, coreSubs.settlements),
+                    Pair(sec, enh)
+                )
+            }.collect { (core, secEnh) ->
+                val (sec, enh) = secEnh
+                val balances = TravelFinanceCalculator.computeBalances(
+                    members = core.members,
+                    expenses = core.expenses,
+                    settlements = core.settlements
+                )
+                val suggestions = TravelFinanceCalculator.computeSettlementSuggestions(balances)
+                val analytics = TravelFinanceCalculator.computeGroupAnalytics(
+                    expenses = core.expenses,
+                    settlements = core.settlements,
+                    members = core.members
+                )
+                val budgetSummary = TravelFinanceCalculator.computeBudgetSummary(
+                    budget = enh.budget,
+                    members = core.members,
+                    expenses = core.expenses
+                )
+                val itineraryDays = sec.itinerary
+                    .groupBy { it.dayNumber }
+                    .toSortedMap()
+                    .map { (dayNum, items) ->
+                        ItineraryDay(
+                            dayNumber = dayNum,
+                            title = "Day $dayNum",
+                            items = items.sortedBy { it.order }
+                        )
+                    }
+                val activeMovement = sec.movements.firstOrNull { it.isOngoing }
+                val historyMovements = sec.movements.filterNot { it.isOngoing }
+
+                _uiState.update { state ->
+                    val updatedCommentsExp = state.activeCommentsExpense?.let { active ->
+                        core.expenses.firstOrNull { it.id == active.id } ?: active
+                    }
+                    val updatedReceiptExp = state.activeReceiptExpense?.let { active ->
+                        core.expenses.firstOrNull { it.id == active.id } ?: active
+                    }
+                    state.copy(
+                        groupId = groupId,
+                        isLoading = false,
+                        group = core.group?.copy(
+                            members = core.members,
+                            memberCount = core.members.size.coerceAtLeast(core.group.memberCount)
+                        ),
+                        members = core.members,
+                        expenses = core.expenses,
+                        balances = balances,
+                        settlementSuggestions = suggestions,
+                        settlements = core.settlements,
+                        itineraryDays = itineraryDays,
+                        activeMovement = activeMovement,
+                        movementHistory = historyMovements,
+                        chatMessages = sec.chat,
+                        polls = sec.polls,
+                        analytics = analytics,
+                        activities = sec.activities,
+                        tripBudget = enh.budget,
+                        budgetSummary = budgetSummary,
+                        announcements = enh.announcements,
+                        tasks = enh.tasks,
+                        emergencyContacts = enh.emergencyContacts,
+                        activeCommentsExpense = updatedCommentsExp,
+                        activeReceiptExpense = updatedReceiptExp
+                    )
+                }
+
+                // Auto-close expired polls once cleanly in Firestore (with 5s buffer for device clock skew)
+                val nowWithSkewBuffer = System.currentTimeMillis() - 5_000L
+                sec.polls
+                    .filter {
+                        it.status.equals("open", ignoreCase = true) &&
+                            it.closesAtMillis > 0L &&
+                            nowWithSkewBuffer >= it.closesAtMillis &&
+                            it.id !in autoClosedPollIds
+                    }
+                    .forEach { expired ->
+                        autoClosedPollIds.add(expired.id)
+                        viewModelScope.launch { repository.closePoll(groupId, expired.id) }
+                    }
+
+                // Trigger live weather fetch once when destination or first geocoded itinerary stop becomes available
+                val destination = core.group?.destination.orEmpty().trim()
+                val firstMapped = sec.itinerary.firstOrNull { it.hasCoordinates }
+                val weatherKey = if (firstMapped != null) {
+                    "${firstMapped.latitude},${firstMapped.longitude}"
+                } else {
+                    destination
+                }
+                if (weatherKey.isNotBlank() && weatherKey != lastWeatherQueryKey) {
+                    lastWeatherQueryKey = weatherKey
+                    fetchWeatherFor(
+                        destinationName = firstMapped?.location?.ifBlank { destination } ?: destination,
+                        lat = firstMapped?.latitude,
+                        lon = firstMapped?.longitude
+                    )
+                }
+            }
+        }
+    }
+
+    private fun <T> kotlinx.coroutines.flow.Flow<T>.safeCatch(
+        path: String,
+        fallback: T,
+        isSubcollection: Boolean = true
+    ): kotlinx.coroutines.flow.Flow<T> = catch { error ->
+        val firestoreException = generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+        if (error is CancellationException && firestoreException == null) throw error
+        val message = handleFirestoreError(firestoreException ?: error, OperationType.LIST, path)
+        val suppressTransientBanner = isSubcollection &&
+            firestoreException?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED &&
+            _uiState.value.group == null
+        _uiState.update { state ->
+            if (suppressTransientBanner) {
+                state.copy(isLoading = false)
+            } else {
+                state.copy(isLoading = false, errorMessage = message)
+            }
+        }
+        emit(fallback)
+    }
+
+    private data class CoreSubcollectionSnapshot(
+        val members: List<GroupMember>,
+        val expenses: List<Expense>,
+        val settlements: List<Settlement>
+    )
+
+    private data class CoreGroupSnapshot(
+        val group: TravelGroup?,
+        val members: List<GroupMember>,
+        val expenses: List<Expense>,
+        val settlements: List<Settlement>
+    )
+
+    private data class SecondaryGroupSnapshot(
+        val itinerary: List<ItineraryItem>,
+        val movements: List<MovementRecord>,
+        val chat: List<ChatMessage>,
+        val polls: List<Poll>,
+        val activities: List<ActivityLog>
+    )
+
+    private data class EnhancedGroupSnapshot(
+        val budget: TripBudget?,
+        val announcements: List<GroupAnnouncement>,
+        val tasks: List<GroupTask>,
+        val emergencyContacts: List<EmergencyContact>
+    )
+
+    // --- Live Weather & Geocoding ---
+
+    fun refreshWeather(force: Boolean = true) {
+        val state = _uiState.value
+        val destination = state.group?.destination.orEmpty().trim()
+        val firstMapped = state.itineraryDays.flatMap { it.items }.firstOrNull { it.hasCoordinates }
+        if (destination.isBlank() && firstMapped == null) {
+            _uiState.update {
+                it.copy(weatherState = it.weatherState.copy(isLoading = false, errorMessage = "Add a trip destination or stop location to view live weather."))
+            }
+            return
+        }
+        if (force) {
+            fetchWeatherFor(
+                destinationName = firstMapped?.location?.ifBlank { destination } ?: destination,
+                lat = firstMapped?.latitude,
+                lon = firstMapped?.longitude
+            )
+        }
+    }
+
+    private fun fetchWeatherFor(destinationName: String, lat: Double?, lon: Double?) {
+        if (!_uiState.value.isOnline) {
+            _uiState.update {
+                it.copy(
+                    weatherState = it.weatherState.copy(
+                        isLoading = false,
+                        errorMessage = if (it.weatherState.weather == null) "Offline — connect to the internet to fetch live weather." else null
+                    )
+                )
+            }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(weatherState = it.weatherState.copy(isLoading = true, errorMessage = null)) }
+            weatherService.fetchDestinationWeather(destinationName, lat, lon)
+                .onSuccess { weather ->
+                    _uiState.update {
+                        it.copy(weatherState = WeatherUiState(isLoading = false, weather = weather, errorMessage = null))
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            weatherState = it.weatherState.copy(
+                                isLoading = false,
+                                errorMessage = err.message ?: "Weather currently unavailable."
+                            )
+                        )
+                    }
+                }
+        }
+    }
+
+    fun lookupCoordinates(query: String, onResult: (Result<GeocodedLocation>) -> Unit) {
+        viewModelScope.launch {
+            val res = weatherService.geocodePlace(query)
+            onResult(res)
+        }
+    }
+
+    // --- Trip Completion (Trip History) ---
+
+    fun setTripCompleted(completed: Boolean) {
+        val groupId = _uiState.value.groupId
+        if (!_uiState.value.currentUserRole.canCompleteTrip()) {
+            _uiState.update { it.copy(errorMessage = "Only the group Admin can mark a trip as completed.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.setTripCompleted(groupId, completed)
+                .onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            successMessage = if (completed) "Trip archived to Trip History." else "Trip reopened as Active."
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isBusy = false, errorMessage = err.message) }
+                }
+        }
+    }
+
+    // --- Trip Budget ---
+
+    fun saveTripBudget(totalBudget: Double, memberLimits: Map<String, Double>) {
+        val groupId = _uiState.value.groupId
+        if (!_uiState.value.currentUserRole.canManageBudget()) {
+            _uiState.update { it.copy(errorMessage = "Only the group Admin can configure trip budgets.") }
+            return
+        }
+        if (totalBudget < 0.0) {
+            _uiState.update { it.copy(errorMessage = "Trip budget must be 0 or greater.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.saveTripBudget(groupId, totalBudget, memberLimits)
+                .onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            successMessage = "Trip budget saved (${Formatters.formatCurrency(totalBudget)})."
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isBusy = false, errorMessage = err.message) }
+                }
+        }
+    }
+
+    // --- Member Roles & Auto-Approve Settings ---
+
+    fun updateMemberRole(userId: String, newRole: GroupRole) {
+        val groupId = _uiState.value.groupId
+        if (!_uiState.value.currentUserRole.canManageRoles()) {
+            _uiState.update { it.copy(errorMessage = "Only the group Admin can change member roles.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.updateMemberRole(groupId, userId, newRole)
+                .onSuccess {
+                    _uiState.update { it.copy(isBusy = false, successMessage = "Role updated to ${newRole.displayLabel}.") }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isBusy = false, errorMessage = err.message) }
+                }
+        }
+    }
+
+    fun removeMember(userId: String) {
+        val groupId = _uiState.value.groupId
+        if (!_uiState.value.currentUserRole.canManageRoles()) {
+            _uiState.update { it.copy(errorMessage = "Only the group Admin can remove members.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.removeMember(groupId, userId)
+                .onSuccess {
+                    _uiState.update { it.copy(isBusy = false, successMessage = "Member removed from group.") }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isBusy = false, errorMessage = err.message) }
+                }
+        }
+    }
+
+    fun toggleAutoApproveExpenses(enabled: Boolean) {
+        val groupId = _uiState.value.groupId
+        if (!_uiState.value.currentUserRole.canChangeAutoApprove()) {
+            _uiState.update { it.copy(errorMessage = "Only the group Admin can change Auto-Approve Expenses.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.setAutoApproveExpenses(groupId, enabled)
+                .onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            successMessage = if (enabled) {
+                                "Auto-Approve Expenses enabled."
+                            } else {
+                                "Expenses now require Admin/Co-admin approval."
+                            }
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isBusy = false, errorMessage = err.message) }
+                }
+        }
+    }
+
+    // --- Expenses, Receipts & Comments ---
+
+    fun addExpense(
+        description: String,
+        amount: Double,
+        category: ExpenseCategory,
+        paidById: String,
+        splitBetweenIds: List<String>,
+        receiptDraft: ReceiptAttachmentDraft? = null
+    ) {
+        val groupId = _uiState.value.groupId
+        if (_uiState.value.isSubmittingExpense) return
+        if (description.isBlank() || amount <= 0.0 || splitBetweenIds.isEmpty()) {
+            _uiState.update { it.copy(errorMessage = "Provide a description, valid ₹ amount, and at least one member to split with.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, isSubmittingExpense = true, errorMessage = null, successMessage = null) }
+            repository.addExpense(
+                groupId,
+                CreateExpenseRequest(
+                    description = description.trim(),
+                    amount = amount,
+                    category = category.apiValue,
+                    paidById = paidById,
+                    splitBetween = splitBetweenIds,
+                    currency = Formatters.DEFAULT_CURRENCY_CODE,
+                    receiptDraft = receiptDraft
+                )
+            ).onSuccess { exp ->
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        isSubmittingExpense = false,
+                        successMessage = "Expense submitted (${Formatters.formatCurrency(exp.amount)} • ${exp.parsedStatus.label})."
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(isBusy = false, isSubmittingExpense = false, errorMessage = err.message) }
+            }
+        }
+    }
+
+    fun approveExpense(expenseId: String) {
+        val groupId = _uiState.value.groupId
+        if (!_uiState.value.currentUserRole.canVerifyExpenses()) {
+            _uiState.update { it.copy(errorMessage = "Only Admin or Co-admin can approve expenses.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.approveExpense(groupId, expenseId)
+                .onSuccess {
+                    _uiState.update { it.copy(isBusy = false, successMessage = "Expense approved and balances updated.") }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isBusy = false, errorMessage = err.message) }
+                }
+        }
+    }
+
+    fun rejectExpense(expenseId: String, reason: String) {
+        val groupId = _uiState.value.groupId
+        if (!_uiState.value.currentUserRole.canVerifyExpenses()) {
+            _uiState.update { it.copy(errorMessage = "Only Admin or Co-admin can reject expenses.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.rejectExpense(groupId, expenseId, reason.ifBlank { "Rejected during review" })
+                .onSuccess {
+                    _uiState.update { it.copy(isBusy = false, successMessage = "Expense rejected.") }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isBusy = false, errorMessage = err.message) }
+                }
+        }
+    }
+
+    fun openReceiptPreview(expense: Expense) {
+        val receiptId = expense.receiptId ?: return
+        val groupId = _uiState.value.groupId
+        _uiState.update {
+            it.copy(activeReceiptExpense = expense, activeReceipt = null, isLoadingReceipt = true, errorMessage = null)
+        }
+        viewModelScope.launch {
+            repository.fetchReceipt(groupId, receiptId)
+                .onSuccess { receipt ->
+                    _uiState.update { it.copy(activeReceipt = receipt, isLoadingReceipt = false) }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isLoadingReceipt = false, errorMessage = err.message) }
+                }
+        }
+    }
+
+    fun dismissReceiptPreview() {
+        _uiState.update { it.copy(activeReceipt = null, activeReceiptExpense = null, isLoadingReceipt = false) }
+    }
+
+    fun replaceExpenseReceipt(expense: Expense, draft: ReceiptAttachmentDraft) {
+        val groupId = _uiState.value.groupId
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.replaceExpenseReceipt(groupId, expense.id, expense.receiptId, draft)
+                .onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            activeReceipt = null,
+                            activeReceiptExpense = null,
+                            successMessage = "Receipt attached (${draft.fileName})."
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isBusy = false, errorMessage = err.message) }
+                }
+        }
+    }
+
+    fun removeExpenseReceipt(expense: Expense) {
+        val receiptId = expense.receiptId ?: return
+        val groupId = _uiState.value.groupId
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.removeExpenseReceipt(groupId, expense.id, receiptId)
+                .onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            activeReceipt = null,
+                            activeReceiptExpense = null,
+                            successMessage = "Receipt removed."
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isBusy = false, errorMessage = err.message) }
+                }
+        }
+    }
+
+    fun openExpenseComments(expense: Expense) {
+        val groupId = _uiState.value.groupId
+        commentsObservationJob?.cancel()
+        _uiState.update { it.copy(activeCommentsExpense = expense, activeExpenseComments = emptyList()) }
+        commentsObservationJob = viewModelScope.launch {
+            repository.observeExpenseComments(groupId, expense.id)
+                .safeCatch("groups/$groupId/expenses/${expense.id}/comments", emptyList())
+                .collect { comments ->
+                    _uiState.update { it.copy(activeExpenseComments = comments) }
+                }
+        }
+    }
+
+    fun closeExpenseComments() {
+        commentsObservationJob?.cancel()
+        _uiState.update { it.copy(activeCommentsExpense = null, activeExpenseComments = emptyList()) }
+    }
+
+    fun addExpenseComment(expenseId: String, text: String) {
+        val groupId = _uiState.value.groupId
+        if (text.isBlank()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null) }
+            repository.addExpenseComment(groupId, expenseId, text)
+                .onSuccess { _uiState.update { it.copy(isBusy = false) } }
+                .onFailure { err -> _uiState.update { it.copy(isBusy = false, errorMessage = err.message) } }
+        }
+    }
+
+    fun updateExpenseComment(expenseId: String, commentId: String, text: String) {
+        val groupId = _uiState.value.groupId
+        if (text.isBlank()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null) }
+            repository.updateExpenseComment(groupId, expenseId, commentId, text)
+                .onSuccess { _uiState.update { it.copy(isBusy = false, successMessage = "Comment updated.") } }
+                .onFailure { err -> _uiState.update { it.copy(isBusy = false, errorMessage = err.message) } }
+        }
+    }
+
+    fun deleteExpenseComment(expenseId: String, commentId: String) {
+        val groupId = _uiState.value.groupId
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null) }
+            repository.deleteExpenseComment(groupId, expenseId, commentId)
+                .onSuccess { _uiState.update { it.copy(isBusy = false, successMessage = "Comment deleted.") } }
+                .onFailure { err -> _uiState.update { it.copy(isBusy = false, errorMessage = err.message) } }
+        }
+    }
+
+    // --- Settlements ---
+
+    fun createSettlement(fromUserId: String, toUserId: String, amount: Double, note: String) {
+        val groupId = _uiState.value.groupId
+        if (fromUserId == toUserId || amount <= 0.0) {
+            _uiState.update { it.copy(errorMessage = "Select two different members and enter a valid ₹ settlement amount.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.createSettlement(
+                groupId,
+                CreateSettlementRequest(fromUserId, toUserId, amount, note.trim())
+            ).onSuccess {
+                _uiState.update { it.copy(isBusy = false, successMessage = "Settlement recorded and awaiting confirmation.") }
+            }.onFailure { err ->
+                _uiState.update { it.copy(isBusy = false, errorMessage = err.message) }
+            }
+        }
+    }
+
+    fun confirmSettlement(settlementId: String) {
+        val groupId = _uiState.value.groupId
+        val existing = _uiState.value.settlements.firstOrNull { it.id == settlementId }
+        if (existing?.isCompleted == true || settlementId in _uiState.value.confirmingSettlementIds) {
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    confirmingSettlementIds = it.confirmingSettlementIds + settlementId,
+                    errorMessage = null,
+                    successMessage = null
+                )
+            }
+            repository.confirmSettlement(groupId, settlementId)
+                .onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            confirmingSettlementIds = it.confirmingSettlementIds - settlementId,
+                            successMessage = "Settlement confirmed and balances updated."
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            confirmingSettlementIds = it.confirmingSettlementIds - settlementId,
+                            errorMessage = err.message
+                        )
+                    }
+                }
+        }
+    }
+
+    // --- Smart Itinerary & Map Coordinates ---
+
+    fun addItineraryItem(
+        dayNumber: Int,
+        title: String,
+        description: String,
+        location: String,
+        startTime: String,
+        durationMinutes: Int,
+        type: ItineraryItemType,
+        latitude: Double? = null,
+        longitude: Double? = null
+    ) {
+        val groupId = _uiState.value.groupId
+        if (!_uiState.value.currentUserRole.canManageItineraryAndMovement()) {
+            _uiState.update { it.copy(errorMessage = "Only Admin or Co-admin can modify the itinerary.") }
+            return
+        }
+        if (title.isBlank()) {
+            _uiState.update { it.copy(errorMessage = "Enter a title for the stop or meal.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.addItineraryItem(
+                groupId,
+                CreateItineraryItemRequest(
+                    dayNumber = dayNumber,
+                    title = title.trim(),
+                    description = description.trim(),
+                    location = location.trim(),
+                    startTime = startTime.trim(),
+                    durationMinutes = durationMinutes.coerceAtLeast(5),
+                    type = type.apiValue,
+                    latitude = latitude,
+                    longitude = longitude
+                )
+            ).onSuccess {
+                _uiState.update { it.copy(isBusy = false, successMessage = "${type.label} added to Day $dayNumber.") }
+            }.onFailure { err ->
+                _uiState.update { it.copy(isBusy = false, errorMessage = err.message) }
+            }
+        }
+    }
+
+    fun updateItineraryItem(itemId: String, request: UpdateItineraryItemRequest) {
+        val groupId = _uiState.value.groupId
+        if (!_uiState.value.currentUserRole.canManageItineraryAndMovement()) {
+            _uiState.update { it.copy(errorMessage = "Only Admin or Co-admin can update itinerary entries.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.updateItineraryItem(groupId, itemId, request)
+                .onSuccess {
+                    _uiState.update { it.copy(isBusy = false, successMessage = "Itinerary updated.") }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isBusy = false, errorMessage = err.message) }
+                }
+        }
+    }
+
+    fun updateItineraryStatus(item: ItineraryItem, newStatus: ItineraryItemStatus) {
+        updateItineraryItem(item.id, UpdateItineraryItemRequest(status = newStatus.apiValue))
+    }
+
+    fun moveItineraryItem(dayNumber: Int, itemIndex: Int, direction: Int) {
+        val groupId = _uiState.value.groupId
+        if (!_uiState.value.currentUserRole.canManageItineraryAndMovement()) return
+        val day = _uiState.value.itineraryDays.firstOrNull { it.dayNumber == dayNumber } ?: return
+        val targetIndex = itemIndex + direction
+        if (targetIndex !in day.items.indices) return
+
+        val reordered = day.items.toMutableList()
+        val moved = reordered.removeAt(itemIndex)
+        reordered.add(targetIndex, moved)
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null) }
+            repository.reorderItinerary(groupId, dayNumber, reordered.map { it.id })
+                .onSuccess {
+                    _uiState.update { it.copy(isBusy = false, successMessage = "Itinerary order updated.") }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isBusy = false, errorMessage = err.message) }
+                }
+        }
+    }
+
+    // --- Group Announcements ---
+
+    fun createAnnouncement(title: String, description: String, priority: AnnouncementPriority, pinned: Boolean) {
+        val groupId = _uiState.value.groupId
+        if (!_uiState.value.currentUserRole.canManageAnnouncements()) {
+            _uiState.update { it.copy(errorMessage = "Only Admin or Co-admin can post announcements.") }
+            return
+        }
+        if (title.isBlank() || description.isBlank()) {
+            _uiState.update { it.copy(errorMessage = "Enter a title and message for the announcement.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.createAnnouncement(groupId, title, description, priority, pinned)
+                .onSuccess { _uiState.update { it.copy(isBusy = false, successMessage = "Announcement posted.") } }
+                .onFailure { err -> _uiState.update { it.copy(isBusy = false, errorMessage = err.message) } }
+        }
+    }
+
+    fun updateAnnouncement(id: String, title: String, description: String, priority: AnnouncementPriority, pinned: Boolean) {
+        val groupId = _uiState.value.groupId
+        if (!_uiState.value.currentUserRole.canManageAnnouncements()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.updateAnnouncement(groupId, id, title, description, priority, pinned)
+                .onSuccess { _uiState.update { it.copy(isBusy = false, successMessage = "Announcement updated.") } }
+                .onFailure { err -> _uiState.update { it.copy(isBusy = false, errorMessage = err.message) } }
+        }
+    }
+
+    fun deleteAnnouncement(id: String) {
+        val groupId = _uiState.value.groupId
+        if (!_uiState.value.currentUserRole.canManageAnnouncements()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.deleteAnnouncement(groupId, id)
+                .onSuccess { _uiState.update { it.copy(isBusy = false, successMessage = "Announcement deleted.") } }
+                .onFailure { err -> _uiState.update { it.copy(isBusy = false, errorMessage = err.message) } }
+        }
+    }
+
+    fun markAnnouncementRead(id: String) {
+        val groupId = _uiState.value.groupId
+        viewModelScope.launch {
+            repository.markAnnouncementRead(groupId, id)
+        }
+    }
+
+    // --- Task Assignments ---
+
+    fun createTask(
+        title: String,
+        description: String,
+        assignedToUid: String,
+        assignedToName: String,
+        dueDate: String,
+        priority: TaskPriority
+    ) {
+        val groupId = _uiState.value.groupId
+        if (!_uiState.value.currentUserRole.canManageTasks()) {
+            _uiState.update { it.copy(errorMessage = "Only Admin or Co-admin can create tasks.") }
+            return
+        }
+        if (title.isBlank() || assignedToUid.isBlank()) {
+            _uiState.update { it.copy(errorMessage = "Provide a task title and assign a group member.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.createTask(groupId, title, description, assignedToUid, assignedToName, dueDate, priority)
+                .onSuccess { _uiState.update { it.copy(isBusy = false, successMessage = "Task assigned to $assignedToName.") } }
+                .onFailure { err -> _uiState.update { it.copy(isBusy = false, errorMessage = err.message) } }
+        }
+    }
+
+    fun updateTaskStatus(taskId: String, status: TaskStatus) {
+        val groupId = _uiState.value.groupId
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.updateTaskStatus(groupId, taskId, status)
+                .onSuccess { _uiState.update { it.copy(isBusy = false, successMessage = "Task marked ${status.label}.") } }
+                .onFailure { err -> _uiState.update { it.copy(isBusy = false, errorMessage = err.message) } }
+        }
+    }
+
+    fun deleteTask(taskId: String) {
+        val groupId = _uiState.value.groupId
+        if (!_uiState.value.currentUserRole.canManageTasks()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.deleteTask(groupId, taskId)
+                .onSuccess { _uiState.update { it.copy(isBusy = false, successMessage = "Task deleted.") } }
+                .onFailure { err -> _uiState.update { it.copy(isBusy = false, errorMessage = err.message) } }
+        }
+    }
+
+    // --- Emergency Contacts ---
+
+    fun addEmergencyContact(
+        name: String,
+        relationship: String,
+        phoneNumber: String,
+        description: String,
+        isPrimary: Boolean
+    ) {
+        val groupId = _uiState.value.groupId
+        if (!_uiState.value.currentUserRole.canManageEmergencyContacts()) {
+            _uiState.update { it.copy(errorMessage = "Only the group Admin can manage emergency contacts.") }
+            return
+        }
+        if (name.isBlank() || phoneNumber.isBlank()) {
+            _uiState.update { it.copy(errorMessage = "Enter contact name and phone number.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.addEmergencyContact(groupId, name, relationship, phoneNumber, description, isPrimary)
+                .onSuccess { _uiState.update { it.copy(isBusy = false, successMessage = "Emergency contact added.") } }
+                .onFailure { err -> _uiState.update { it.copy(isBusy = false, errorMessage = err.message) } }
+        }
+    }
+
+    fun updateEmergencyContact(
+        contactId: String,
+        name: String,
+        relationship: String,
+        phoneNumber: String,
+        description: String,
+        isPrimary: Boolean
+    ) {
+        val groupId = _uiState.value.groupId
+        if (!_uiState.value.currentUserRole.canManageEmergencyContacts()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.updateEmergencyContact(groupId, contactId, name, relationship, phoneNumber, description, isPrimary)
+                .onSuccess { _uiState.update { it.copy(isBusy = false, successMessage = "Emergency contact updated.") } }
+                .onFailure { err -> _uiState.update { it.copy(isBusy = false, errorMessage = err.message) } }
+        }
+    }
+
+    fun deleteEmergencyContact(contactId: String) {
+        val groupId = _uiState.value.groupId
+        if (!_uiState.value.currentUserRole.canManageEmergencyContacts()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.deleteEmergencyContact(groupId, contactId)
+                .onSuccess { _uiState.update { it.copy(isBusy = false, successMessage = "Emergency contact removed.") } }
+                .onFailure { err -> _uiState.update { it.copy(isBusy = false, errorMessage = err.message) } }
+        }
+    }
+
+    // --- Movement Tracking ---
+
+    fun startMovement(request: StartMovementRequest) {
+        val state = _uiState.value
+        val groupId = state.groupId
+        if (!state.currentUserRole.canManageItineraryAndMovement()) {
+            _uiState.update { it.copy(errorMessage = "Only Admin or Co-admin can start a movement.") }
+            return
+        }
+        if (state.activeMovement?.isOngoing == true) {
+            _uiState.update { it.copy(errorMessage = "End the current ongoing movement before starting a new one.") }
+            return
+        }
+        if (request.origin.isBlank() || request.destination.isBlank()) {
+            _uiState.update { it.copy(errorMessage = "Select both a starting location and destination from the itinerary.") }
+            return
+        }
+        val sameId = !request.originItineraryItemId.isNullOrBlank() &&
+            request.originItineraryItemId == request.destinationItineraryItemId
+        if (sameId || request.origin.trim().equals(request.destination.trim(), ignoreCase = true)) {
+            _uiState.update { it.copy(errorMessage = "Starting location and destination cannot be the same.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.startMovement(groupId, request)
+                .onSuccess { mv ->
+                    val dayNote = mv.itineraryDay?.let { " (Day $it)" }.orEmpty()
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            successMessage = "Movement started toward ${mv.destination}$dayNote."
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isBusy = false, errorMessage = err.message) }
+                }
+        }
+    }
+
+    fun endMovement(movementId: String, markDestinationCompleted: Boolean = false) {
+        val state = _uiState.value
+        val groupId = state.groupId
+        if (!state.currentUserRole.canManageItineraryAndMovement()) {
+            _uiState.update { it.copy(errorMessage = "Only Admin or Co-admin can end a movement.") }
+            return
+        }
+        val targetMovement = state.activeMovement?.takeIf { it.id == movementId }
+            ?: state.movementHistory.firstOrNull { it.id == movementId }
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.endMovement(groupId, movementId)
+                .onSuccess {
+                    if (markDestinationCompleted && targetMovement != null) {
+                        val resolved = MovementItineraryPlanner.resolveMovementDestination(
+                            movement = targetMovement,
+                            days = _uiState.value.itineraryDays
+                        )
+                        // Only mark as completed if the user explicitly opted in AND the item still exists in PLANNED state
+                        if (resolved.state == LinkedItineraryState.PLANNED && resolved.liveItem != null) {
+                            repository.updateItineraryItem(
+                                groupId = groupId,
+                                itemId = resolved.liveItem.id,
+                                request = UpdateItineraryItemRequest(status = ItineraryItemStatus.COMPLETED.apiValue)
+                            ).onSuccess {
+                                _uiState.update {
+                                    it.copy(
+                                        isBusy = false,
+                                        successMessage = "Movement completed and \"${resolved.displayName}\" marked as Completed."
+                                    )
+                                }
+                            }.onFailure { itineraryErr ->
+                                _uiState.update {
+                                    it.copy(
+                                        isBusy = false,
+                                        successMessage = "Movement marked as completed.",
+                                        errorMessage = "Could not update itinerary status: ${itineraryErr.message}"
+                                    )
+                                }
+                            }
+                            return@onSuccess
+                        }
+                    }
+                    _uiState.update {
+                        it.copy(isBusy = false, successMessage = "Movement marked as completed.")
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isBusy = false, errorMessage = err.message) }
+                }
+        }
+    }
+
+    // --- Group Chat ---
+
+    fun startChatPolling() = Unit
+    fun stopChatPolling() = Unit
+
+    fun sendChatMessage(content: String) {
+        val groupId = _uiState.value.groupId
+        if (content.isBlank()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null) }
+            repository.sendChatMessage(groupId, content)
+                .onSuccess { _uiState.update { it.copy(isBusy = false) } }
+                .onFailure { err -> _uiState.update { it.copy(isBusy = false, errorMessage = err.message) } }
+        }
+    }
+
+    // --- Voting / Polls ---
+
+    fun createPoll(
+        question: String,
+        options: List<String>,
+        allowMultiple: Boolean,
+        closesAtMillis: Long = 0L,
+        resultsVisibility: PollResultsVisibility = PollResultsVisibility.ALWAYS
+    ) {
+        val groupId = _uiState.value.groupId
+        val cleanedOptions = options.map { it.trim() }.filter { it.isNotEmpty() }
+        if (question.isBlank() || cleanedOptions.size < 2) {
+            _uiState.update { it.copy(errorMessage = "Enter a poll question and at least 2 options.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.createPoll(groupId, question, cleanedOptions, allowMultiple, closesAtMillis, resultsVisibility)
+                .onSuccess {
+                    _uiState.update { it.copy(isBusy = false, successMessage = "Poll created.") }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isBusy = false, errorMessage = err.message) }
+                }
+        }
+    }
+
+    fun castVote(poll: Poll, optionId: String) {
+        val groupId = _uiState.value.groupId
+        if (!poll.isOpen) {
+            _uiState.update { it.copy(errorMessage = "This poll is already closed.") }
+            return
+        }
+        if (!poll.allowMultiple && poll.userHasVoted) {
+            _uiState.update { it.copy(errorMessage = "You have already voted in this single-choice poll.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null) }
+            repository.castVote(groupId, poll.id, optionId)
+                .onSuccess { _uiState.update { it.copy(isBusy = false, successMessage = "Vote recorded.") } }
+                .onFailure { err -> _uiState.update { it.copy(isBusy = false, errorMessage = err.message) } }
+        }
+    }
+
+    fun closePoll(pollId: String) {
+        val groupId = _uiState.value.groupId
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null) }
+            repository.closePoll(groupId, pollId)
+                .onSuccess { _uiState.update { it.copy(isBusy = false, successMessage = "Poll closed.") } }
+                .onFailure { err -> _uiState.update { it.copy(isBusy = false, errorMessage = err.message) } }
+        }
+    }
+
+    fun clearFeedback() {
+        _uiState.update { it.copy(errorMessage = null, successMessage = null) }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        groupObservationJob?.cancel()
+        commentsObservationJob?.cancel()
+    }
+}

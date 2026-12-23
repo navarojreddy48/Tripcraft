@@ -1,0 +1,1025 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Security Primitives ---
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidUidList(arr, maxLen) {
+      return arr is list && arr.size() <= maxLen && (arr.size() == 0 || arr[0] is string);
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function groupDoc(groupId) {
+      return get(/databases/$(database)/documents/groups/$(groupId)).data;
+    }
+
+    function groupExists(groupId) {
+      return exists(/databases/$(database)/documents/groups/$(groupId));
+    }
+
+    function isGroupMember(groupId) {
+      return groupExists(groupId) && request.auth.uid in groupDoc(groupId).memberUids;
+    }
+
+    function isGroupAdmin(groupId) {
+      return groupExists(groupId) && groupDoc(groupId).adminUid == request.auth.uid;
+    }
+
+    function isGroupLeader(groupId) {
+      return groupExists(groupId) && (
+        groupDoc(groupId).adminUid == request.auth.uid ||
+        request.auth.uid in groupDoc(groupId).coAdminUids
+      );
+    }
+
+    // --- Entity Validation Blueprints ---
+
+    function isValidUserProfile(data) {
+      return isValidString(data.userId, 1, 128) &&
+             isValidString(data.name, 1, 80) &&
+             isValidString(data.email, 3, 160) &&
+             (!('phone' in data) || data.phone == null || isValidString(data.phone, 0, 32)) &&
+             (!('avatarUrl' in data) || data.avatarUrl == null || isValidString(data.avatarUrl, 0, 1024)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidNotification(data) {
+      return isValidString(data.type, 1, 40) &&
+             isValidString(data.title, 1, 120) &&
+             isValidString(data.message, 1, 500) &&
+             (!('groupId' in data) || data.groupId == null || isValidId(data.groupId)) &&
+             data.read is bool &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidInviteCode(data) {
+      return isValidId(data.groupId) &&
+             isValidString(data.adminUid, 1, 128) &&
+             isValidTimestamp(data.createdAt);
+    }
+
+    function isValidGroup(data) {
+      return isValidString(data.name, 1, 100) &&
+             isValidString(data.destination, 1, 120) &&
+             isValidString(data.description, 0, 500) &&
+             isValidString(data.startDate, 1, 32) &&
+             isValidString(data.endDate, 1, 32) &&
+             isValidString(data.inviteCode, 4, 24) &&
+             isValidString(data.currency, 3, 8) &&
+             (!('status' in data) || data.status in ['active', 'completed']) &&
+             (!('completedAt' in data) || data.completedAt == null || isValidTimestamp(data.completedAt)) &&
+             isValidString(data.adminUid, 1, 128) &&
+             data.autoApproveExpenses is bool &&
+             isValidUidList(data.memberUids, 50) &&
+             data.memberUids.size() >= 1 &&
+             isValidUidList(data.coAdminUids, 20) &&
+             data.totalExpenses is number && data.totalExpenses >= 0 &&
+             data.pendingApprovalsCount is int && data.pendingApprovalsCount >= 0 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidGroupMember(data) {
+      return isValidString(data.userId, 1, 128) &&
+             isValidString(data.name, 1, 80) &&
+             isValidString(data.email, 0, 160) &&
+             (!('avatarUrl' in data) || data.avatarUrl == null || isValidString(data.avatarUrl, 0, 1024)) &&
+             data.role in ['admin', 'co-admin', 'member'] &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidExpense(data) {
+      return isValidId(data.groupId) &&
+             isValidString(data.groupName, 0, 100) &&
+             isValidString(data.description, 1, 200) &&
+             data.amount is number && data.amount > 0 && data.amount <= 100000000 &&
+             (!('currency' in data) || isValidString(data.currency, 3, 8)) &&
+             data.category in ['Food', 'Transportation', 'Accommodation', 'Shopping', 'Activities', 'Other'] &&
+             isValidString(data.paidById, 1, 128) &&
+             isValidString(data.paidByName, 1, 80) &&
+             isValidUidList(data.splitBetween, 50) &&
+             data.splitBetween.size() >= 1 &&
+             data.perPersonShare is number && data.perPersonShare >= 0 &&
+             data.status in ['pending', 'approved', 'rejected'] &&
+             (!('rejectionReason' in data) || data.rejectionReason == null || isValidString(data.rejectionReason, 0, 300)) &&
+             (!('receiptId' in data) || data.receiptId == null || isValidId(data.receiptId)) &&
+             (!('receiptFileName' in data) || data.receiptFileName == null || isValidString(data.receiptFileName, 0, 200)) &&
+             (!('receiptMimeType' in data) || data.receiptMimeType == null || data.receiptMimeType in ['image/jpeg', 'image/jpg', 'image/png', 'application/pdf']) &&
+             (!('receiptSizeBytes' in data) || data.receiptSizeBytes == null || (data.receiptSizeBytes is int && data.receiptSizeBytes >= 0 && data.receiptSizeBytes <= 5242880)) &&
+             isValidString(data.createdByUid, 1, 128) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidReceipt(data) {
+      return isValidId(data.groupId) &&
+             isValidId(data.expenseId) &&
+             isValidString(data.fileName, 1, 200) &&
+             data.mimeType in ['image/jpeg', 'image/jpg', 'image/png', 'application/pdf'] &&
+             data.sizeBytes is int && data.sizeBytes >= 1 && data.sizeBytes <= 5242880 &&
+             isValidString(data.dataBase64, 1, 900000) &&
+             isValidString(data.uploadedByUid, 1, 128) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidExpenseComment(data) {
+      return isValidId(data.groupId) &&
+             isValidId(data.expenseId) &&
+             isValidString(data.senderId, 1, 128) &&
+             isValidString(data.senderName, 1, 80) &&
+             isValidString(data.text, 1, 1000) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidBudget(data) {
+      return isValidId(data.groupId) &&
+             data.totalBudget is number && data.totalBudget >= 0 && data.totalBudget <= 100000000 &&
+             isValidString(data.currency, 3, 8) &&
+             data.memberLimits is map && data.memberLimits.size() <= 50 &&
+             data.notifiedThresholds is list && data.notifiedThresholds.size() <= 10 &&
+             isValidString(data.updatedByUid, 1, 128) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidAnnouncement(data) {
+      return isValidId(data.groupId) &&
+             isValidString(data.title, 1, 140) &&
+             isValidString(data.description, 1, 1500) &&
+             data.priority in ['low', 'normal', 'high', 'urgent'] &&
+             data.pinned is bool &&
+             isValidString(data.createdByUid, 1, 128) &&
+             isValidString(data.createdByName, 1, 80) &&
+             isValidUidList(data.readByUids, 100) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidTask(data) {
+      return isValidId(data.groupId) &&
+             isValidString(data.title, 1, 140) &&
+             isValidString(data.description, 0, 1000) &&
+             isValidString(data.assignedToUid, 1, 128) &&
+             isValidString(data.assignedToName, 1, 80) &&
+             isValidString(data.createdByUid, 1, 128) &&
+             isValidString(data.createdByName, 1, 80) &&
+             isValidString(data.dueDate, 0, 40) &&
+             data.priority in ['low', 'medium', 'high'] &&
+             data.status in ['pending', 'in_progress', 'completed', 'cancelled'] &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidEmergencyContact(data) {
+      return isValidId(data.groupId) &&
+             isValidString(data.name, 1, 100) &&
+             isValidString(data.relationship, 1, 80) &&
+             isValidString(data.phoneNumber, 3, 32) &&
+             isValidString(data.description, 0, 300) &&
+             data.isPrimary is bool &&
+             isValidString(data.createdByUid, 1, 128) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidSettlement(data) {
+      return isValidId(data.groupId) &&
+             isValidString(data.fromUserId, 1, 128) &&
+             isValidString(data.fromUserName, 1, 80) &&
+             isValidString(data.toUserId, 1, 128) &&
+             isValidString(data.toUserName, 1, 80) &&
+             data.fromUserId != data.toUserId &&
+             data.amount is number && data.amount > 0 && data.amount <= 100000000 &&
+             (!('currency' in data) || isValidString(data.currency, 3, 8)) &&
+             data.status in ['pending', 'completed'] &&
+             (!('note' in data) || data.note == null || isValidString(data.note, 0, 300)) &&
+             isValidString(data.createdByUid, 1, 128) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt) &&
+             (!('confirmedAt' in data) || data.confirmedAt == null || isValidTimestamp(data.confirmedAt));
+    }
+
+    function isValidItineraryItem(data) {
+      return data.dayNumber is int && data.dayNumber >= 1 && data.dayNumber <= 60 &&
+             isValidString(data.title, 1, 120) &&
+             isValidString(data.description, 0, 500) &&
+             isValidString(data.location, 0, 200) &&
+             isValidString(data.startTime, 0, 40) &&
+             data.durationMinutes is int && data.durationMinutes >= 5 && data.durationMinutes <= 1440 &&
+             data.type in ['place', 'breakfast', 'lunch', 'dinner'] &&
+             data.status in ['planned', 'completed', 'skipped'] &&
+             data.order is int && data.order >= 0 && data.order <= 500 &&
+             (!('latitude' in data) || data.latitude == null || (data.latitude is number && data.latitude >= -90 && data.latitude <= 90)) &&
+             (!('longitude' in data) || data.longitude == null || (data.longitude is number && data.longitude >= -180 && data.longitude <= 180)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidMovement(data) {
+      return isValidId(data.groupId) &&
+             isValidString(data.origin, 1, 160) &&
+             isValidString(data.destination, 1, 160) &&
+             data.status in ['ongoing', 'completed'] &&
+             isValidString(data.startedByUid, 1, 128) &&
+             isValidString(data.startedByName, 1, 80) &&
+             (!('notes' in data) || data.notes == null || isValidString(data.notes, 0, 300)) &&
+             (!('originItineraryItemId' in data) || data.originItineraryItemId == null || isValidId(data.originItineraryItemId)) &&
+             (!('destinationItineraryItemId' in data) || data.destinationItineraryItemId == null || isValidId(data.destinationItineraryItemId)) &&
+             !('originItineraryItemId' in data && 'destinationItineraryItemId' in data && data.originItineraryItemId != null && data.destinationItineraryItemId != null && data.originItineraryItemId == data.destinationItineraryItemId) &&
+             (!('itineraryDay' in data) || data.itineraryDay == null || (data.itineraryDay is int && data.itineraryDay >= 1 && data.itineraryDay <= 365)) &&
+             (!('destinationTitle' in data) || data.destinationTitle == null || isValidString(data.destinationTitle, 1, 160)) &&
+             (!('destinationPlannedTime' in data) || data.destinationPlannedTime == null || isValidString(data.destinationPlannedTime, 0, 40)) &&
+             (!('estimatedDistanceKm' in data) || data.estimatedDistanceKm == null || (data.estimatedDistanceKm is number && data.estimatedDistanceKm >= 0 && data.estimatedDistanceKm <= 25000)) &&
+             (!('estimatedDurationMinutes' in data) || data.estimatedDurationMinutes == null || (data.estimatedDurationMinutes is int && data.estimatedDurationMinutes >= 1 && data.estimatedDurationMinutes <= 10080)) &&
+             (!('originLatitude' in data) || data.originLatitude == null || (data.originLatitude is number && data.originLatitude >= -90 && data.originLatitude <= 90)) &&
+             (!('originLongitude' in data) || data.originLongitude == null || (data.originLongitude is number && data.originLongitude >= -180 && data.originLongitude <= 180)) &&
+             (!('destinationLatitude' in data) || data.destinationLatitude == null || (data.destinationLatitude is number && data.destinationLatitude >= -90 && data.destinationLatitude <= 90)) &&
+             (!('destinationLongitude' in data) || data.destinationLongitude == null || (data.destinationLongitude is number && data.destinationLongitude >= -180 && data.destinationLongitude <= 180)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt) &&
+             (!('endedAt' in data) || data.endedAt == null || isValidTimestamp(data.endedAt));
+    }
+
+    function isValidChatMessage(data) {
+      return isValidId(data.groupId) &&
+             isValidString(data.senderId, 1, 128) &&
+             isValidString(data.senderName, 1, 80) &&
+             isValidString(data.content, 1, 1000) &&
+             isValidTimestamp(data.createdAt);
+    }
+
+    function isValidPoll(data) {
+      return isValidId(data.groupId) &&
+             isValidString(data.question, 1, 200) &&
+             data.status in ['open', 'closed'] &&
+             data.allowMultiple is bool &&
+             (!('closesAtMillis' in data) || data.closesAtMillis == null || (data.closesAtMillis is int && data.closesAtMillis >= 0)) &&
+             (!('resultsVisibility' in data) || data.resultsVisibility in ['always', 'after_vote', 'after_close']) &&
+             isValidString(data.createdByUid, 1, 128) &&
+             isValidString(data.createdByName, 1, 80) &&
+             data.options is list && data.options.size() >= 2 && data.options.size() <= 10 &&
+             isValidUidList(data.voterUids, 200) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidActivity(data) {
+      return isValidId(data.groupId) &&
+             isValidString(data.groupName, 0, 100) &&
+             isValidString(data.type, 1, 40) &&
+             isValidString(data.userId, 1, 128) &&
+             isValidString(data.userName, 1, 80) &&
+             isValidString(data.description, 1, 400) &&
+             isValidTimestamp(data.createdAt);
+    }
+
+    // --- 1. Private User Profile & User-Scoped Notifications ---
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+                       isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().keys().hasAll(['userId', 'name', 'email', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'name', 'email', 'phone', 'avatarUrl', 'createdAt', 'updatedAt']) &&
+                       isValidUserProfile(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       isValidUserProfile(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email', 'phone', 'avatarUrl', 'updatedAt']);
+
+      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+
+      match /notifications/{notificationId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(notificationId) && request.auth.uid == userId;
+        allow list: if isSignedIn() && request.auth.uid == userId;
+
+        allow create: if isSignedIn() &&
+                         isValidId(userId) &&
+                         isValidId(notificationId) &&
+                         incoming().keys().hasAll(['type', 'title', 'message', 'read', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['type', 'title', 'message', 'groupId', 'read', 'createdAt', 'updatedAt']) &&
+                         isValidNotification(incoming()) && (
+                           request.auth.uid == userId ||
+                           (
+                             'groupId' in incoming() &&
+                             incoming().groupId != null &&
+                             isGroupMember(incoming().groupId) &&
+                             userId in groupDoc(incoming().groupId).memberUids
+                           )
+                         );
+
+        allow update: if isSignedIn() &&
+                         isValidId(userId) &&
+                         isValidId(notificationId) &&
+                         request.auth.uid == userId &&
+                         isValidNotification(incoming()) &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['read', 'updatedAt']);
+
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(notificationId) && request.auth.uid == userId;
+      }
+    }
+
+    // --- 2. Invite Code Lookup (No Listing / Enumeration) ---
+
+    match /inviteCodes/{inviteCode} {
+      allow get: if isSignedIn() && isValidId(inviteCode);
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+                       isValidId(inviteCode) &&
+                       incoming().adminUid == request.auth.uid &&
+                       incoming().keys().hasAll(['groupId', 'adminUid', 'createdAt']) &&
+                       incoming().keys().hasOnly(['groupId', 'adminUid', 'createdAt']) &&
+                       isValidInviteCode(incoming());
+
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(inviteCode) && existing().adminUid == request.auth.uid;
+    }
+
+    // --- 3. Collaborative Travel Groups & Subcollections ---
+
+    match /groups/{groupId} {
+      allow get: if isSignedIn() && isValidId(groupId) && request.auth.uid in existing().memberUids;
+      allow list: if isSignedIn() && request.auth.uid in existing().memberUids;
+
+      allow create: if isSignedIn() &&
+                       isValidId(groupId) &&
+                       incoming().adminUid == request.auth.uid &&
+                       request.auth.uid in incoming().memberUids &&
+                       incoming().memberUids.size() == 1 &&
+                       incoming().coAdminUids.size() == 0 &&
+                       incoming().keys().hasAll([
+                         'name', 'destination', 'description', 'startDate', 'endDate',
+                         'inviteCode', 'currency', 'adminUid', 'autoApproveExpenses',
+                         'memberUids', 'coAdminUids', 'totalExpenses', 'pendingApprovalsCount',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'name', 'destination', 'description', 'startDate', 'endDate',
+                         'inviteCode', 'currency', 'status', 'completedAt', 'adminUid',
+                         'autoApproveExpenses', 'memberUids', 'coAdminUids', 'totalExpenses',
+                         'pendingApprovalsCount', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidGroup(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(groupId) &&
+                       isValidGroup(incoming()) &&
+                       incoming().adminUid == existing().adminUid &&
+                       incoming().inviteCode == existing().inviteCode &&
+                       incoming().createdAt == existing().createdAt && (
+                         // Action 1: Admin updates group details, settings, status, or rosters
+                         (
+                           request.auth.uid == existing().adminUid &&
+                           existing().adminUid in incoming().memberUids &&
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'name', 'destination', 'description', 'startDate', 'endDate',
+                             'currency', 'status', 'completedAt',
+                             'autoApproveExpenses', 'memberUids', 'coAdminUids',
+                             'totalExpenses', 'pendingApprovalsCount', 'updatedAt'
+                           ])
+                         ) ||
+                         // Action 2: Group member updates group expense summary counters
+                         (
+                           request.auth.uid in existing().memberUids &&
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'totalExpenses', 'pendingApprovalsCount', 'updatedAt'
+                           ])
+                         ) ||
+                         // Action 3: Join group via valid invite code (adds self to memberUids only)
+                         (
+                           !(request.auth.uid in existing().memberUids) &&
+                           request.auth.uid in incoming().memberUids &&
+                           incoming().memberUids.size() == existing().memberUids.size() + 1 &&
+                           incoming().memberUids.hasAll(existing().memberUids) &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt'])
+                         )
+                       );
+
+      allow delete: if isSignedIn() && isValidId(groupId) && existing().adminUid == request.auth.uid;
+
+      // 3a. Group Members
+      match /members/{memberUid} {
+        allow get: if isSignedIn() && isValidId(groupId) && isValidId(memberUid) && isGroupMember(groupId);
+        allow list: if isSignedIn() && isValidId(groupId) && isGroupMember(groupId);
+
+        allow create: if isSignedIn() &&
+                         isValidId(groupId) &&
+                         isValidId(memberUid) &&
+                         incoming().userId == memberUid &&
+                         incoming().keys().hasAll(['userId', 'name', 'email', 'role', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'name', 'email', 'avatarUrl', 'role', 'createdAt', 'updatedAt']) &&
+                         isValidGroupMember(incoming()) &&
+                         isGroupMember(groupId) && (
+                           (request.auth.uid == memberUid && isGroupAdmin(groupId) && incoming().role == 'admin') ||
+                           (request.auth.uid == memberUid && !isGroupAdmin(groupId) && incoming().role == 'member')
+                         );
+
+        allow update: if isSignedIn() &&
+                         isValidId(groupId) &&
+                         isValidId(memberUid) &&
+                         isValidGroupMember(incoming()) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         isGroupMember(groupId) && (
+                           // Action 1: Admin promotes/demotes Co-admin
+                           (
+                             isGroupAdmin(groupId) &&
+                             existing().role != 'admin' &&
+                             incoming().role in ['co-admin', 'member'] &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['role', 'updatedAt'])
+                           ) ||
+                           // Action 2: Member updates their own display profile fields (never role)
+                           (
+                             request.auth.uid == memberUid &&
+                             incoming().role == existing().role &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'avatarUrl', 'updatedAt'])
+                           )
+                         );
+
+        allow delete: if isSignedIn() &&
+                         isValidId(groupId) &&
+                         isValidId(memberUid) &&
+                         isGroupAdmin(groupId) &&
+                         existing().role != 'admin';
+      }
+
+      // 3b. Group Expenses, Receipt Reference, & Comments
+      match /expenses/{expenseId} {
+        allow get: if isSignedIn() && isValidId(groupId) && isValidId(expenseId) && isGroupMember(groupId);
+        allow list: if isSignedIn() && isValidId(groupId) && isGroupMember(groupId);
+
+        allow create: if isSignedIn() &&
+                         isValidId(groupId) &&
+                         isValidId(expenseId) &&
+                         incoming().groupId == groupId &&
+                         incoming().createdByUid == request.auth.uid &&
+                         incoming().keys().hasAll([
+                           'groupId', 'groupName', 'description', 'amount', 'category',
+                           'paidById', 'paidByName', 'splitBetween', 'perPersonShare',
+                           'status', 'createdByUid', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'groupId', 'groupName', 'description', 'amount', 'currency', 'category',
+                           'paidById', 'paidByName', 'splitBetween', 'perPersonShare',
+                           'status', 'rejectionReason', 'receiptId', 'receiptFileName',
+                           'receiptMimeType', 'receiptSizeBytes', 'createdByUid', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidExpense(incoming()) &&
+                         isGroupMember(groupId) && (
+                           incoming().status == 'pending' ||
+                           (incoming().status == 'approved' && groupDoc(groupId).autoApproveExpenses == true)
+                         );
+
+        allow update: if isSignedIn() &&
+                         isValidId(groupId) &&
+                         isValidId(expenseId) &&
+                         isValidExpense(incoming()) &&
+                         incoming().groupId == existing().groupId &&
+                         incoming().createdByUid == existing().createdByUid &&
+                         incoming().amount == existing().amount &&
+                         incoming().createdAt == existing().createdAt && (
+                           // Action 1: Admin/Co-admin approves or rejects pending expense (terminal lock)
+                           (
+                             isGroupLeader(groupId) &&
+                             existing().status == 'pending' &&
+                             incoming().status in ['approved', 'rejected'] &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'rejectionReason', 'updatedAt'])
+                           ) ||
+                           // Action 2: Expense creator or Leader attaches/replaces/removes receipt reference
+                           (
+                             isGroupMember(groupId) &&
+                             (existing().createdByUid == request.auth.uid || isGroupLeader(groupId)) &&
+                             incoming().status == existing().status &&
+                             incoming().diff(existing()).affectedKeys().hasOnly([
+                               'receiptId', 'receiptFileName', 'receiptMimeType', 'receiptSizeBytes', 'updatedAt'
+                             ])
+                           )
+                         );
+
+        allow delete: if isSignedIn() && isValidId(groupId) && isValidId(expenseId) && isGroupAdmin(groupId);
+
+        // 3b-i. Expense Comments & Discussion
+        match /comments/{commentId} {
+          allow get: if isSignedIn() && isValidId(groupId) && isValidId(expenseId) && isValidId(commentId) && isGroupMember(groupId);
+          allow list: if isSignedIn() && isValidId(groupId) && isValidId(expenseId) && isGroupMember(groupId);
+
+          allow create: if isSignedIn() &&
+                           isValidId(groupId) &&
+                           isValidId(expenseId) &&
+                           isValidId(commentId) &&
+                           incoming().groupId == groupId &&
+                           incoming().expenseId == expenseId &&
+                           incoming().senderId == request.auth.uid &&
+                           incoming().keys().hasAll(['groupId', 'expenseId', 'senderId', 'senderName', 'text', 'createdAt', 'updatedAt']) &&
+                           incoming().keys().hasOnly(['groupId', 'expenseId', 'senderId', 'senderName', 'text', 'createdAt', 'updatedAt']) &&
+                           isValidExpenseComment(incoming()) &&
+                           isGroupMember(groupId);
+
+          allow update: if isSignedIn() &&
+                           isValidId(groupId) &&
+                           isValidId(expenseId) &&
+                           isValidId(commentId) &&
+                           isGroupMember(groupId) &&
+                           existing().senderId == request.auth.uid &&
+                           incoming().groupId == existing().groupId &&
+                           incoming().expenseId == existing().expenseId &&
+                           incoming().senderId == existing().senderId &&
+                           incoming().createdAt == existing().createdAt &&
+                           isValidExpenseComment(incoming()) &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['text', 'updatedAt']);
+
+          allow delete: if isSignedIn() &&
+                           isValidId(groupId) &&
+                           isValidId(expenseId) &&
+                           isValidId(commentId) &&
+                           isGroupMember(groupId) &&
+                           (existing().senderId == request.auth.uid || isGroupAdmin(groupId));
+        }
+      }
+
+      // 3b-ii. Group-Scoped Expense Receipts (Binary/Document Storage Reference)
+      match /receipts/{receiptId} {
+        allow get: if isSignedIn() && isValidId(groupId) && isValidId(receiptId) && isGroupMember(groupId);
+        allow list: if isSignedIn() && isValidId(groupId) && isGroupMember(groupId);
+
+        allow create: if isSignedIn() &&
+                         isValidId(groupId) &&
+                         isValidId(receiptId) &&
+                         incoming().groupId == groupId &&
+                         incoming().uploadedByUid == request.auth.uid &&
+                         incoming().keys().hasAll([
+                           'groupId', 'expenseId', 'fileName', 'mimeType', 'sizeBytes',
+                           'dataBase64', 'uploadedByUid', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'groupId', 'expenseId', 'fileName', 'mimeType', 'sizeBytes',
+                           'dataBase64', 'uploadedByUid', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidReceipt(incoming()) &&
+                         isGroupMember(groupId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(groupId) &&
+                         isValidId(receiptId) &&
+                         isGroupMember(groupId) &&
+                         (existing().uploadedByUid == request.auth.uid || isGroupLeader(groupId)) &&
+                         incoming().groupId == existing().groupId &&
+                         incoming().expenseId == existing().expenseId &&
+                         incoming().createdAt == existing().createdAt &&
+                         isValidReceipt(incoming()) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'fileName', 'mimeType', 'sizeBytes', 'dataBase64', 'uploadedByUid', 'updatedAt'
+                         ]);
+
+        allow delete: if isSignedIn() &&
+                         isValidId(groupId) &&
+                         isValidId(receiptId) &&
+                         isGroupMember(groupId) &&
+                         (existing().uploadedByUid == request.auth.uid || isGroupLeader(groupId));
+      }
+
+      // 3c. Group Settlements (Terminal State Locked)
+      match /settlements/{settlementId} {
+        allow get: if isSignedIn() && isValidId(groupId) && isValidId(settlementId) && isGroupMember(groupId);
+        allow list: if isSignedIn() && isValidId(groupId) && isGroupMember(groupId);
+
+        allow create: if isSignedIn() &&
+                         isValidId(groupId) &&
+                         isValidId(settlementId) &&
+                         incoming().groupId == groupId &&
+                         incoming().createdByUid == request.auth.uid &&
+                         incoming().status == 'pending' &&
+                         incoming().keys().hasAll([
+                           'groupId', 'fromUserId', 'fromUserName', 'toUserId', 'toUserName',
+                           'amount', 'status', 'createdByUid', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'groupId', 'fromUserId', 'fromUserName', 'toUserId', 'toUserName',
+                           'amount', 'currency', 'status', 'note', 'createdByUid', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidSettlement(incoming()) &&
+                         isGroupMember(groupId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(groupId) &&
+                         isValidId(settlementId) &&
+                         isValidSettlement(incoming()) &&
+                         incoming().groupId == existing().groupId &&
+                         incoming().fromUserId == existing().fromUserId &&
+                         incoming().toUserId == existing().toUserId &&
+                         incoming().amount == existing().amount &&
+                         incoming().createdAt == existing().createdAt &&
+                         isGroupMember(groupId) &&
+                         existing().status == 'pending' &&
+                         incoming().status == 'completed' &&
+                         (isGroupLeader(groupId) || request.auth.uid == existing().toUserId) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['status', 'confirmedAt', 'updatedAt']);
+
+        allow delete: if false;
+      }
+
+      // 3d. Smart Itinerary (Admin & Co-admin managed, optional coordinates)
+      match /itinerary/{itemId} {
+        allow get: if isSignedIn() && isValidId(groupId) && isValidId(itemId) && isGroupMember(groupId);
+        allow list: if isSignedIn() && isValidId(groupId) && isGroupMember(groupId);
+
+        allow create: if isSignedIn() &&
+                         isValidId(groupId) &&
+                         isValidId(itemId) &&
+                         incoming().keys().hasAll([
+                           'dayNumber', 'title', 'description', 'location', 'startTime',
+                           'durationMinutes', 'type', 'status', 'order', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'dayNumber', 'title', 'description', 'location', 'startTime',
+                           'durationMinutes', 'type', 'status', 'order', 'latitude', 'longitude',
+                           'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidItineraryItem(incoming()) &&
+                         isGroupLeader(groupId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(groupId) &&
+                         isValidId(itemId) &&
+                         isValidItineraryItem(incoming()) &&
+                         incoming().createdAt == existing().createdAt &&
+                         isGroupLeader(groupId) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'dayNumber', 'title', 'description', 'location', 'startTime',
+                           'durationMinutes', 'type', 'status', 'order', 'latitude', 'longitude', 'updatedAt'
+                         ]);
+
+        allow delete: if isSignedIn() && isValidId(groupId) && isValidId(itemId) && isGroupLeader(groupId);
+      }
+
+      // 3e. Group Movements (Admin & Co-admin managed, terminal lock on completion)
+      match /movements/{movementId} {
+        allow get: if isSignedIn() && isValidId(groupId) && isValidId(movementId) && isGroupMember(groupId);
+        allow list: if isSignedIn() && isValidId(groupId) && isGroupMember(groupId);
+
+        allow create: if isSignedIn() &&
+                         isValidId(groupId) &&
+                         isValidId(movementId) &&
+                         incoming().groupId == groupId &&
+                         incoming().startedByUid == request.auth.uid &&
+                         incoming().status == 'ongoing' &&
+                         incoming().keys().hasAll([
+                           'groupId', 'origin', 'destination', 'status',
+                           'startedByUid', 'startedByName', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'groupId', 'origin', 'destination', 'status',
+                           'startedByUid', 'startedByName', 'notes',
+                           'originItineraryItemId', 'destinationItineraryItemId',
+                           'itineraryDay', 'destinationTitle', 'destinationPlannedTime',
+                           'estimatedDistanceKm', 'estimatedDurationMinutes',
+                           'originLatitude', 'originLongitude',
+                           'destinationLatitude', 'destinationLongitude',
+                           'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidMovement(incoming()) &&
+                         isGroupLeader(groupId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(groupId) &&
+                         isValidId(movementId) &&
+                         isValidMovement(incoming()) &&
+                         incoming().groupId == existing().groupId &&
+                         incoming().startedByUid == existing().startedByUid &&
+                         incoming().createdAt == existing().createdAt &&
+                         isGroupLeader(groupId) &&
+                         existing().status == 'ongoing' &&
+                         incoming().status == 'completed' &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['status', 'endedAt', 'updatedAt']);
+
+        allow delete: if false;
+      }
+
+      // 3f. Group Chat Messages (Immutable)
+      match /messages/{messageId} {
+        allow get: if isSignedIn() && isValidId(groupId) && isValidId(messageId) && isGroupMember(groupId);
+        allow list: if isSignedIn() && isValidId(groupId) && isGroupMember(groupId);
+
+        allow create: if isSignedIn() &&
+                         isValidId(groupId) &&
+                         isValidId(messageId) &&
+                         incoming().groupId == groupId &&
+                         incoming().senderId == request.auth.uid &&
+                         incoming().keys().hasAll(['groupId', 'senderId', 'senderName', 'content', 'createdAt']) &&
+                         incoming().keys().hasOnly(['groupId', 'senderId', 'senderName', 'content', 'createdAt']) &&
+                         isValidChatMessage(incoming()) &&
+                         isGroupMember(groupId);
+
+        allow update: if false;
+        allow delete: if false;
+      }
+
+      // 3g. Group Voting Polls (With Closing Deadlines & Privacy Controls)
+      match /polls/{pollId} {
+        allow get: if isSignedIn() && isValidId(groupId) && isValidId(pollId) && isGroupMember(groupId);
+        allow list: if isSignedIn() && isValidId(groupId) && isGroupMember(groupId);
+
+        allow create: if isSignedIn() &&
+                         isValidId(groupId) &&
+                         isValidId(pollId) &&
+                         incoming().groupId == groupId &&
+                         incoming().createdByUid == request.auth.uid &&
+                         incoming().status == 'open' &&
+                         incoming().keys().hasAll([
+                           'groupId', 'question', 'status', 'allowMultiple',
+                           'createdByUid', 'createdByName', 'options', 'voterUids',
+                           'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'groupId', 'question', 'status', 'allowMultiple',
+                           'closesAtMillis', 'resultsVisibility',
+                           'createdByUid', 'createdByName', 'options', 'voterUids',
+                           'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidPoll(incoming()) &&
+                         isGroupMember(groupId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(groupId) &&
+                         isValidId(pollId) &&
+                         isValidPoll(incoming()) &&
+                         incoming().groupId == existing().groupId &&
+                         incoming().createdByUid == existing().createdByUid &&
+                         incoming().createdAt == existing().createdAt &&
+                         isGroupMember(groupId) && (
+                           // Action 1: Member casts vote on open, non-expired poll
+                           (
+                             existing().status == 'open' &&
+                             incoming().status == 'open' &&
+                             (!('closesAtMillis' in existing()) || existing().closesAtMillis == null || existing().closesAtMillis == 0 || request.time.toMillis() < existing().closesAtMillis) &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['options', 'voterUids', 'updatedAt'])
+                           ) ||
+                           // Action 2: Leader or poll creator closes an open poll (terminal lock)
+                           (
+                             (isGroupLeader(groupId) || existing().createdByUid == request.auth.uid) &&
+                             existing().status == 'open' &&
+                             incoming().status == 'closed' &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+                           ) ||
+                           // Action 3: Any group member auto-closes an expired open poll
+                           (
+                             existing().status == 'open' &&
+                             incoming().status == 'closed' &&
+                             'closesAtMillis' in existing() &&
+                             existing().closesAtMillis is int &&
+                             existing().closesAtMillis > 0 &&
+                             request.time.toMillis() >= existing().closesAtMillis &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+                           )
+                         );
+
+        allow delete: if isSignedIn() && isValidId(groupId) && isValidId(pollId) && isGroupAdmin(groupId);
+      }
+
+      // 3h. Activity Timeline (Append-Only)
+      match /activities/{activityId} {
+        allow get: if isSignedIn() && isValidId(groupId) && isValidId(activityId) && isGroupMember(groupId);
+        allow list: if isSignedIn() && isValidId(groupId) && isGroupMember(groupId);
+
+        allow create: if isSignedIn() &&
+                         isValidId(groupId) &&
+                         isValidId(activityId) &&
+                         incoming().groupId == groupId &&
+                         incoming().userId == request.auth.uid &&
+                         incoming().keys().hasAll([
+                           'groupId', 'groupName', 'type', 'userId', 'userName', 'description', 'createdAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'groupId', 'groupName', 'type', 'userId', 'userName', 'description', 'createdAt'
+                         ]) &&
+                         isValidActivity(incoming()) &&
+                         isGroupMember(groupId);
+
+        allow update: if false;
+        allow delete: if false;
+      }
+
+      // 3i. Trip Budgets (Admin sets group & member limits; threshold dedup recorded)
+      match /budgets/{budgetId} {
+        allow get: if isSignedIn() && isValidId(groupId) && isValidId(budgetId) && isGroupMember(groupId);
+        allow list: if isSignedIn() && isValidId(groupId) && isGroupMember(groupId);
+
+        allow create: if isSignedIn() &&
+                         isValidId(groupId) &&
+                         isValidId(budgetId) &&
+                         incoming().groupId == groupId &&
+                         incoming().updatedByUid == request.auth.uid &&
+                         incoming().keys().hasAll([
+                           'groupId', 'totalBudget', 'currency', 'memberLimits',
+                           'notifiedThresholds', 'updatedByUid', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'groupId', 'totalBudget', 'currency', 'memberLimits',
+                           'notifiedThresholds', 'updatedByUid', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidBudget(incoming()) &&
+                         isGroupAdmin(groupId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(groupId) &&
+                         isValidId(budgetId) &&
+                         isValidBudget(incoming()) &&
+                         incoming().groupId == existing().groupId &&
+                         incoming().createdAt == existing().createdAt && (
+                           // Action 1: Admin edits overall budget or member limits
+                           (
+                             isGroupAdmin(groupId) &&
+                             incoming().updatedByUid == request.auth.uid &&
+                             incoming().diff(existing()).affectedKeys().hasOnly([
+                               'totalBudget', 'currency', 'memberLimits', 'notifiedThresholds',
+                               'updatedByUid', 'updatedAt'
+                             ])
+                           ) ||
+                           // Action 2: Group member records newly triggered alert thresholds (append-only)
+                           (
+                             isGroupMember(groupId) &&
+                             incoming().notifiedThresholds.hasAll(existing().notifiedThresholds) &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['notifiedThresholds', 'updatedAt'])
+                           )
+                         );
+
+        allow delete: if isSignedIn() && isValidId(groupId) && isValidId(budgetId) && isGroupAdmin(groupId);
+      }
+
+      // 3j. Group Announcements (Admin & Co-admin create/edit/pin/delete; Members mark read)
+      match /announcements/{announcementId} {
+        allow get: if isSignedIn() && isValidId(groupId) && isValidId(announcementId) && isGroupMember(groupId);
+        allow list: if isSignedIn() && isValidId(groupId) && isGroupMember(groupId);
+
+        allow create: if isSignedIn() &&
+                         isValidId(groupId) &&
+                         isValidId(announcementId) &&
+                         incoming().groupId == groupId &&
+                         incoming().createdByUid == request.auth.uid &&
+                         incoming().keys().hasAll([
+                           'groupId', 'title', 'description', 'priority', 'pinned',
+                           'createdByUid', 'createdByName', 'readByUids', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'groupId', 'title', 'description', 'priority', 'pinned',
+                           'createdByUid', 'createdByName', 'readByUids', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidAnnouncement(incoming()) &&
+                         isGroupLeader(groupId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(groupId) &&
+                         isValidId(announcementId) &&
+                         isValidAnnouncement(incoming()) &&
+                         incoming().groupId == existing().groupId &&
+                         incoming().createdByUid == existing().createdByUid &&
+                         incoming().createdAt == existing().createdAt && (
+                           // Action 1: Admin/Co-admin edits, pins, or updates priority
+                           (
+                             isGroupLeader(groupId) &&
+                             incoming().diff(existing()).affectedKeys().hasOnly([
+                               'title', 'description', 'priority', 'pinned', 'readByUids', 'updatedAt'
+                             ])
+                           ) ||
+                           // Action 2: Member marks announcement as read (adds self only)
+                           (
+                             isGroupMember(groupId) &&
+                             request.auth.uid in incoming().readByUids &&
+                             incoming().readByUids.hasAll(existing().readByUids) &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['readByUids', 'updatedAt'])
+                           )
+                         );
+
+        allow delete: if isSignedIn() && isValidId(groupId) && isValidId(announcementId) && isGroupLeader(groupId);
+      }
+
+      // 3k. Task Assignments (Admin & Co-admin manage; Assigned Member updates status)
+      match /tasks/{taskId} {
+        allow get: if isSignedIn() && isValidId(groupId) && isValidId(taskId) && isGroupMember(groupId);
+        allow list: if isSignedIn() && isValidId(groupId) && isGroupMember(groupId);
+
+        allow create: if isSignedIn() &&
+                         isValidId(groupId) &&
+                         isValidId(taskId) &&
+                         incoming().groupId == groupId &&
+                         incoming().createdByUid == request.auth.uid &&
+                         incoming().keys().hasAll([
+                           'groupId', 'title', 'description', 'assignedToUid', 'assignedToName',
+                           'createdByUid', 'createdByName', 'dueDate', 'priority', 'status',
+                           'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'groupId', 'title', 'description', 'assignedToUid', 'assignedToName',
+                           'createdByUid', 'createdByName', 'dueDate', 'priority', 'status',
+                           'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidTask(incoming()) &&
+                         isGroupLeader(groupId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(groupId) &&
+                         isValidId(taskId) &&
+                         isValidTask(incoming()) &&
+                         incoming().groupId == existing().groupId &&
+                         incoming().createdByUid == existing().createdByUid &&
+                         incoming().createdAt == existing().createdAt && (
+                           // Action 1: Admin/Co-admin edits task details or reassigns
+                           (
+                             isGroupLeader(groupId) &&
+                             incoming().diff(existing()).affectedKeys().hasOnly([
+                               'title', 'description', 'assignedToUid', 'assignedToName',
+                               'dueDate', 'priority', 'status', 'updatedAt'
+                             ])
+                           ) ||
+                           // Action 2: Assigned member updates task status only
+                           (
+                             isGroupMember(groupId) &&
+                             existing().assignedToUid == request.auth.uid &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+                           )
+                         );
+
+        allow delete: if isSignedIn() && isValidId(groupId) && isValidId(taskId) && isGroupLeader(groupId);
+      }
+
+      // 3l. Emergency Contacts (Admin manages; all group members read)
+      match /emergencyContacts/{contactId} {
+        allow get: if isSignedIn() && isValidId(groupId) && isValidId(contactId) && isGroupMember(groupId);
+        allow list: if isSignedIn() && isValidId(groupId) && isGroupMember(groupId);
+
+        allow create: if isSignedIn() &&
+                         isValidId(groupId) &&
+                         isValidId(contactId) &&
+                         incoming().groupId == groupId &&
+                         incoming().createdByUid == request.auth.uid &&
+                         incoming().keys().hasAll([
+                           'groupId', 'name', 'relationship', 'phoneNumber', 'description',
+                           'isPrimary', 'createdByUid', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'groupId', 'name', 'relationship', 'phoneNumber', 'description',
+                           'isPrimary', 'createdByUid', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidEmergencyContact(incoming()) &&
+                         isGroupAdmin(groupId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(groupId) &&
+                         isValidId(contactId) &&
+                         isValidEmergencyContact(incoming()) &&
+                         incoming().groupId == existing().groupId &&
+                         incoming().createdByUid == existing().createdByUid &&
+                         incoming().createdAt == existing().createdAt &&
+                         isGroupAdmin(groupId) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'name', 'relationship', 'phoneNumber', 'description', 'isPrimary', 'updatedAt'
+                         ]);
+
+        allow delete: if isSignedIn() && isValidId(groupId) && isValidId(contactId) && isGroupAdmin(groupId);
+      }
+    }
+  }
+}

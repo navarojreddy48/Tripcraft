@@ -1,0 +1,404 @@
+package com.example.ui.screens.groups
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.CalendarToday
+import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.GroupAdd
+import androidx.compose.material.icons.outlined.Groups
+import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.LocationOn
+import androidx.compose.material.icons.outlined.PictureAsPdf
+import androidx.compose.material.icons.outlined.VpnKey
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import com.example.R
+import com.example.ui.components.EmptyStateCard
+import com.example.ui.components.ErrorBanner
+import com.example.ui.components.PrimaryButton
+import com.example.ui.components.SecondaryButton
+import com.example.ui.components.SkeletonCardList
+import com.example.ui.components.TravelTextField
+import com.example.ui.screens.auth.SuccessBanner
+import com.example.ui.screens.dashboard.GroupPreviewCard
+import com.example.ui.theme.CardBackground
+import com.example.ui.theme.MainText
+import com.example.ui.theme.PrimaryBackground
+import com.example.ui.theme.PrimaryIndigo
+import com.example.ui.theme.PrimaryIndigoSoft
+import com.example.ui.theme.SecondaryText
+import com.example.viewmodel.DashboardUiState
+
+private enum class GroupListTab(val label: String) {
+    ACTIVE("Active Trips"),
+    HISTORY("Trip History"),
+    ALL("All")
+}
+
+@Composable
+fun GroupsScreen(
+    uiState: DashboardUiState,
+    onRefresh: () -> Unit,
+    onCreateGroup: (String, String, String, String, String) -> Unit,
+    onJoinGroup: (String) -> Unit,
+    onOpenGroup: (String) -> Unit,
+    onImportFromPdf: () -> Unit = {}
+) {
+    var showCreateDialog by remember { mutableStateOf(false) }
+    var showJoinDialog by remember { mutableStateOf(false) }
+    var selectedTab by remember { mutableStateOf(GroupListTab.ACTIVE) }
+
+    val displayedGroups = remember(uiState.groups, selectedTab) {
+        when (selectedTab) {
+            GroupListTab.ACTIVE -> uiState.activeGroups
+            GroupListTab.HISTORY -> uiState.completedGroups
+            GroupListTab.ALL -> uiState.groups
+        }
+    }
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(PrimaryBackground)
+            .testTag("groups_screen"),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                PrimaryButton(
+                    text = "Create Group",
+                    icon = Icons.Outlined.Add,
+                    onClick = { showCreateDialog = true },
+                    modifier = Modifier.weight(1f),
+                    testTag = "groups_create_button"
+                )
+                SecondaryButton(
+                    text = "Join Code",
+                    icon = Icons.Outlined.GroupAdd,
+                    onClick = { showJoinDialog = true },
+                    modifier = Modifier.weight(1f),
+                    testTag = "groups_join_button"
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            SecondaryButton(
+                text = "Import Plan from PDF",
+                icon = Icons.Outlined.PictureAsPdf,
+                onClick = onImportFromPdf,
+                modifier = Modifier.fillMaxWidth(),
+                testTag = "groups_import_pdf_button"
+            )
+        }
+
+        // Active Trips vs Trip History segmented filter
+        item {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                item {
+                    FilterChip(
+                        selected = selectedTab == GroupListTab.ACTIVE,
+                        onClick = { selectedTab = GroupListTab.ACTIVE },
+                        label = { Text("Active (${uiState.activeGroups.size})") },
+                        modifier = Modifier.testTag("filter_active_trips"),
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = PrimaryIndigoSoft,
+                            selectedLabelColor = PrimaryIndigo,
+                            containerColor = CardBackground,
+                            labelColor = SecondaryText
+                        )
+                    )
+                }
+                item {
+                    FilterChip(
+                        selected = selectedTab == GroupListTab.HISTORY,
+                        onClick = { selectedTab = GroupListTab.HISTORY },
+                        label = { Text("Trip History (${uiState.completedGroups.size})") },
+                        modifier = Modifier.testTag("filter_trip_history"),
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = PrimaryIndigoSoft,
+                            selectedLabelColor = PrimaryIndigo,
+                            containerColor = CardBackground,
+                            labelColor = SecondaryText
+                        )
+                    )
+                }
+                item {
+                    FilterChip(
+                        selected = selectedTab == GroupListTab.ALL,
+                        onClick = { selectedTab = GroupListTab.ALL },
+                        label = { Text("All (${uiState.groups.size})") },
+                        modifier = Modifier.testTag("filter_all_trips"),
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = PrimaryIndigoSoft,
+                            selectedLabelColor = PrimaryIndigo,
+                            containerColor = CardBackground,
+                            labelColor = SecondaryText
+                        )
+                    )
+                }
+            }
+        }
+
+        if (uiState.errorMessage != null) {
+            item { ErrorBanner(message = uiState.errorMessage, onRetry = onRefresh) }
+        }
+        if (uiState.actionFeedback != null) {
+            item { SuccessBanner(message = uiState.actionFeedback) }
+        }
+
+        if (uiState.isLoading && uiState.groups.isEmpty()) {
+            item { SkeletonCardList(count = 3) }
+        } else if (displayedGroups.isEmpty()) {
+            item {
+                if (selectedTab == GroupListTab.HISTORY) {
+                    EmptyStateCard(
+                        title = "No completed trips yet",
+                        description = "Trips whose end date has passed or that your group Admin marks as Completed appear here with full expense, itinerary, and settlement history preserved.",
+                        icon = Icons.Outlined.History
+                    )
+                } else {
+                    EmptyStateCard(
+                        title = "Start your next group trip",
+                        description = "Create a travel group to collaborate on day-wise itineraries, budgets & expenses in ₹ (INR), polls, and live movement updates.",
+                        illustrationRes = R.drawable.img_empty_trips_1797257385035,
+                        primaryActionLabel = "Create Group",
+                        onPrimaryAction = { showCreateDialog = true },
+                        secondaryActionLabel = "Join with Code",
+                        onSecondaryAction = { showJoinDialog = true }
+                    )
+                }
+            }
+        } else {
+            items(displayedGroups, key = { it.id }) { group ->
+                GroupPreviewCard(
+                    group = group,
+                    onClick = { onOpenGroup(group.id) }
+                )
+            }
+        }
+    }
+
+    if (showCreateDialog) {
+        CreateGroupDialog(
+            isSubmitting = uiState.isSubmittingAction,
+            onDismiss = { showCreateDialog = false },
+            onCreate = { name, destination, start, end, desc ->
+                onCreateGroup(name, destination, start, end, desc)
+                showCreateDialog = false
+            },
+            onImportFromPdf = {
+                showCreateDialog = false
+                onImportFromPdf()
+            }
+        )
+    }
+
+    if (showJoinDialog) {
+        JoinGroupDialog(
+            isSubmitting = uiState.isSubmittingAction,
+            onDismiss = { showJoinDialog = false },
+            onJoin = { code ->
+                onJoinGroup(code)
+                showJoinDialog = false
+            }
+        )
+    }
+}
+
+@Composable
+fun CreateGroupDialog(
+    isSubmitting: Boolean,
+    onDismiss: () -> Unit,
+    onCreate: (String, String, String, String, String) -> Unit,
+    onImportFromPdf: (() -> Unit)? = null
+) {
+    var name by remember { mutableStateOf("") }
+    var destination by remember { mutableStateOf("") }
+    var startDate by remember { mutableStateOf("") }
+    var endDate by remember { mutableStateOf("") }
+    var description by remember { mutableStateOf("") }
+    var validationError by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CardBackground,
+        title = {
+            Text(
+                text = "Create Travel Group",
+                style = MaterialTheme.typography.titleLarge.copy(color = MainText)
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                if (validationError != null) {
+                    ErrorBanner(message = validationError!!)
+                }
+                TravelTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = "Group Name",
+                    placeholder = "Goa Friends Retreat",
+                    leadingIcon = Icons.Outlined.Groups,
+                    testTag = "create_group_name_input"
+                )
+                TravelTextField(
+                    value = destination,
+                    onValueChange = { destination = it },
+                    label = "Destination",
+                    placeholder = "Goa, India",
+                    leadingIcon = Icons.Outlined.LocationOn,
+                    testTag = "create_group_destination_input"
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TravelTextField(
+                        value = startDate,
+                        onValueChange = { startDate = it },
+                        label = "Start Date",
+                        placeholder = "2026-12-20",
+                        leadingIcon = Icons.Outlined.CalendarToday,
+                        modifier = Modifier.weight(1f),
+                        testTag = "create_group_start_input"
+                    )
+                    TravelTextField(
+                        value = endDate,
+                        onValueChange = { endDate = it },
+                        label = "End Date",
+                        placeholder = "2026-12-25",
+                        modifier = Modifier.weight(1f),
+                        testTag = "create_group_end_input"
+                    )
+                }
+                TravelTextField(
+                    value = description,
+                    onValueChange = { description = it },
+                    label = "Trip Notes (optional)",
+                    placeholder = "Flight, resort & itinerary coordination",
+                    leadingIcon = Icons.Outlined.Description,
+                    singleLine = false,
+                    maxLines = 3
+                )
+                if (onImportFromPdf != null) {
+                    SecondaryButton(
+                        text = "Import Plan from PDF",
+                        icon = Icons.Outlined.PictureAsPdf,
+                        onClick = onImportFromPdf,
+                        modifier = Modifier.fillMaxWidth(),
+                        testTag = "create_trip_import_pdf_button"
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            PrimaryButton(
+                text = "Create",
+                isLoading = isSubmitting,
+                onClick = {
+                    if (name.isBlank() || destination.isBlank() || startDate.isBlank() || endDate.isBlank()) {
+                        validationError = "Fill in group name, destination, and both dates."
+                    } else {
+                        onCreate(name, destination, startDate, endDate, description)
+                    }
+                },
+                testTag = "confirm_create_group_button"
+            )
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = SecondaryText)
+            }
+        }
+    )
+}
+
+@Composable
+fun JoinGroupDialog(
+    isSubmitting: Boolean,
+    onDismiss: () -> Unit,
+    onJoin: (String) -> Unit
+) {
+    var inviteCode by remember { mutableStateOf("") }
+    var errorText by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CardBackground,
+        title = {
+            Text(
+                text = "Join Travel Group",
+                style = MaterialTheme.typography.titleLarge.copy(color = MainText)
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Enter the invitation code shared by your group Admin.",
+                    style = MaterialTheme.typography.bodySmall.copy(color = SecondaryText)
+                )
+                TravelTextField(
+                    value = inviteCode,
+                    onValueChange = {
+                        inviteCode = it.uppercase()
+                        errorText = null
+                    },
+                    label = "Invitation Code",
+                    placeholder = "e.g. TRIP-94A2",
+                    leadingIcon = Icons.Outlined.VpnKey,
+                    errorText = errorText,
+                    testTag = "join_group_code_input"
+                )
+            }
+        },
+        confirmButton = {
+            PrimaryButton(
+                text = "Join Group",
+                isLoading = isSubmitting,
+                onClick = {
+                    if (inviteCode.trim().length < 4) {
+                        errorText = "Enter a valid invitation code."
+                    } else {
+                        onJoin(inviteCode.trim())
+                    }
+                },
+                testTag = "confirm_join_group_button"
+            )
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = SecondaryText)
+            }
+        }
+    )
+}
