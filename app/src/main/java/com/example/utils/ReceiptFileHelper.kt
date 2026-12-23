@@ -3,10 +3,15 @@ package com.example.utils
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Base64
 import com.example.data.models.ReceiptAttachmentDraft
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.util.Locale
 
@@ -14,6 +19,7 @@ object ReceiptFileHelper {
 
     const val MAX_UPLOAD_BYTES: Long = 5L * 1024L * 1024L // 5 MB source limit
     private const val MAX_FIRESTORE_BASE64_CHARS: Int = 850_000
+    private const val MAX_RECEIPT_DIMENSION_PX: Int = 1280
 
     val ALLOWED_MIME_TYPES: Set<String> = setOf(
         "image/jpeg",
@@ -49,8 +55,18 @@ object ReceiptFileHelper {
     }
 
     /**
+     * Reads, EXIF-rotates, and compresses a receipt on Dispatchers.IO so UI stays responsive.
+     */
+    suspend fun readReceiptFromUriAsync(context: Context, uri: Uri): Result<ReceiptAttachmentDraft> {
+        val appContext = context.applicationContext
+        return withContext(Dispatchers.IO) {
+            readReceiptFromUri(appContext, uri)
+        }
+    }
+
+    /**
      * Reads a receipt URI chosen via Android Photo Picker or System Document Picker (zero storage permissions).
-     * Images are resized/compressed neatly so they fit comfortably in Firestore group receipt storage.
+     * Images are EXIF-rotated and resized/compressed neatly so they fit comfortably in Firestore receipt storage.
      */
     fun readReceiptFromUri(context: Context, uri: Uri): Result<ReceiptAttachmentDraft> {
         return runCatching {
@@ -115,23 +131,34 @@ object ReceiptFileHelper {
     }
 
     private fun compressImageForCloud(rawBytes: ByteArray): ByteArray {
-        val original = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, boundsOpts)
+        val sampleSize = computeInSampleSize(
+            width = boundsOpts.outWidth,
+            height = boundsOpts.outHeight,
+            reqSize = MAX_RECEIPT_DIMENSION_PX
+        )
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
             ?: throw IllegalArgumentException("Could not decode image receipt.")
-        val maxDimension = 1280
+
+        val oriented = applyExifOrientation(rawBytes, decoded)
+        if (oriented !== decoded) decoded.recycle()
+
         val scale = minOf(
-            maxDimension.toFloat() / original.width.coerceAtLeast(1),
-            maxDimension.toFloat() / original.height.coerceAtLeast(1),
+            MAX_RECEIPT_DIMENSION_PX.toFloat() / oriented.width.coerceAtLeast(1),
+            MAX_RECEIPT_DIMENSION_PX.toFloat() / oriented.height.coerceAtLeast(1),
             1f
         )
         val resized = if (scale < 1f) {
             Bitmap.createScaledBitmap(
-                original,
-                (original.width * scale).toInt().coerceAtLeast(1),
-                (original.height * scale).toInt().coerceAtLeast(1),
+                oriented,
+                (oriented.width * scale).toInt().coerceAtLeast(1),
+                (oriented.height * scale).toInt().coerceAtLeast(1),
                 true
             )
         } else {
-            original
+            oriented
         }
         var quality = 82
         var output: ByteArray
@@ -142,9 +169,54 @@ object ReceiptFileHelper {
             quality -= 12
         } while (((output.size + 2) / 3) * 4 > MAX_FIRESTORE_BASE64_CHARS && quality >= 30)
 
-        if (resized !== original) resized.recycle()
-        original.recycle()
+        if (resized !== oriented) resized.recycle()
+        oriented.recycle()
         return output
+    }
+
+    private fun computeInSampleSize(width: Int, height: Int, reqSize: Int): Int {
+        var inSampleSize = 1
+        if (height > reqSize || width > reqSize) {
+            val halfH = height / 2
+            val halfW = width / 2
+            while ((halfH / inSampleSize) >= reqSize && (halfW / inSampleSize) >= reqSize) {
+                inSampleSize *= 2
+            }
+        }
+        return inSampleSize.coerceAtLeast(1)
+    }
+
+    private fun applyExifOrientation(rawBytes: ByteArray, bitmap: Bitmap): Bitmap {
+        val orientation = runCatching {
+            ExifInterface(ByteArrayInputStream(rawBytes))
+                .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+        val matrix = exifOrientationMatrix(orientation) ?: return bitmap
+        return runCatching {
+            Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        }.getOrDefault(bitmap)
+    }
+
+    internal fun exifOrientationMatrix(orientation: Int): Matrix? {
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(-90f)
+                matrix.postScale(-1f, 1f)
+            }
+            else -> return null
+        }
+        return matrix
     }
 
     fun decodeReceiptBitmap(dataBase64: String): Bitmap? {

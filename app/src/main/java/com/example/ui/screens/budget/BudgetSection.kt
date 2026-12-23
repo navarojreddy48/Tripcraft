@@ -34,9 +34,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -45,11 +45,13 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import com.example.data.models.BudgetAlertLevel
 import com.example.data.models.GroupMember
 import com.example.data.models.MemberBudgetStatus
 import com.example.ui.components.BadgeTone
 import com.example.ui.components.EmptyStateCard
+import com.example.ui.components.ErrorBanner
 import com.example.ui.components.PrimaryButton
 import com.example.ui.components.SecondaryButton
 import com.example.ui.components.SectionHeader
@@ -77,12 +79,12 @@ import com.example.viewmodel.GroupDetailUiState
 @Composable
 fun BudgetSection(
     uiState: GroupDetailUiState,
-    onSaveBudget: (Double, Map<String, Double>) -> Unit
+    onSaveBudget: (Double, Map<String, Double>, () -> Unit, (String) -> Unit) -> Unit
 ) {
     val canManageBudget = uiState.currentUserRole.canManageBudget()
     val summary = uiState.budgetSummary
     val currency = summary.currency
-    var showBudgetDialog by remember { mutableStateOf(false) }
+    var showBudgetDialog by rememberSaveable { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier
@@ -314,10 +316,10 @@ fun BudgetSection(
             initialTotal = uiState.tripBudget?.totalBudget ?: 0.0,
             initialMemberLimits = uiState.tripBudget?.memberLimits.orEmpty(),
             members = uiState.members,
+            isSubmitting = uiState.isBusy,
             onDismiss = { showBudgetDialog = false },
-            onSave = { total, limits ->
-                onSaveBudget(total, limits)
-                showBudgetDialog = false
+            onSave = { total, limits, onSuccess, onError ->
+                onSaveBudget(total, limits, onSuccess, onError)
             }
         )
     }
@@ -428,24 +430,41 @@ private fun TripBudgetEditorDialog(
     initialTotal: Double,
     initialMemberLimits: Map<String, Double>,
     members: List<GroupMember>,
+    isSubmitting: Boolean,
     onDismiss: () -> Unit,
-    onSave: (Double, Map<String, Double>) -> Unit
+    onSave: (Double, Map<String, Double>, () -> Unit, (String) -> Unit) -> Unit
 ) {
-    var totalText by remember {
+    var totalText by rememberSaveable(initialTotal) {
         mutableStateOf(if (initialTotal > 0.0) initialTotal.toLong().toString() else "")
     }
-    val memberLimitInputs = remember(members, initialMemberLimits) {
-        mutableStateMapOf<String, String>().apply {
-            members.forEach { member ->
-                val existing = initialMemberLimits[member.userId] ?: 0.0
-                put(member.userId, if (existing > 0.0) existing.toLong().toString() else "")
-            }
-        }
+    var memberLimitsEncoded by rememberSaveable(members.map { it.userId }.joinToString(","), initialMemberLimits.hashCode()) {
+        val initial = members.mapNotNull { member ->
+            val existing = initialMemberLimits[member.userId] ?: 0.0
+            if (existing > 0.0) "${member.userId}=${existing.toLong()}" else null
+        }.joinToString("\n")
+        mutableStateOf(initial)
     }
-    var validationError by remember { mutableStateOf<String?>(null) }
+    val memberLimitInputs = remember(memberLimitsEncoded) {
+        memberLimitsEncoded.lineSequence()
+            .filter { it.contains("=") }
+            .associate {
+                val idx = it.indexOf('=')
+                it.substring(0, idx) to it.substring(idx + 1)
+            }
+    }
+    fun updateMemberLimit(uid: String, value: String) {
+        val updated = memberLimitInputs.toMutableMap()
+        if (value.isBlank()) updated.remove(uid) else updated[uid] = value
+        memberLimitsEncoded = updated.entries.joinToString("\n") { "${it.key}=${it.value}" }
+    }
+    var validationError by rememberSaveable { mutableStateOf<String?>(null) }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isSubmitting) onDismiss() },
+        properties = DialogProperties(
+            dismissOnBackPress = !isSubmitting,
+            dismissOnClickOutside = !isSubmitting
+        ),
         containerColor = CardBackground,
         title = {
             Text(
@@ -463,6 +482,9 @@ private fun TripBudgetEditorDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                if (validationError != null) {
+                    ErrorBanner(message = validationError!!, onDismiss = { validationError = null })
+                }
                 TravelTextField(
                     value = totalText,
                     onValueChange = { totalText = it; validationError = null },
@@ -470,7 +492,6 @@ private fun TripBudgetEditorDialog(
                     placeholder = "e.g., 125000",
                     leadingIcon = Icons.Outlined.CurrencyRupee,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    errorText = validationError,
                     testTag = "total_budget_input"
                 )
                 if (members.isNotEmpty()) {
@@ -484,7 +505,7 @@ private fun TripBudgetEditorDialog(
                     members.forEach { member ->
                         TravelTextField(
                             value = memberLimitInputs[member.userId].orEmpty(),
-                            onValueChange = { memberLimitInputs[member.userId] = it },
+                            onValueChange = { updateMemberLimit(member.userId, it) },
                             label = member.name.ifBlank { member.email },
                             placeholder = "Leave blank for no cap",
                             leadingIcon = Icons.Outlined.CurrencyRupee,
@@ -497,6 +518,8 @@ private fun TripBudgetEditorDialog(
         confirmButton = {
             PrimaryButton(
                 text = "Save Budget",
+                isLoading = isSubmitting,
+                enabled = !isSubmitting,
                 onClick = {
                     val parsedTotal = totalText.trim().replace(",", "").toDoubleOrNull()
                     if (parsedTotal == null || parsedTotal < 0.0) {
@@ -510,13 +533,19 @@ private fun TripBudgetEditorDialog(
                             limits[uid] = parsed
                         }
                     }
-                    onSave(parsedTotal, limits)
+                    validationError = null
+                    onSave(
+                        parsedTotal,
+                        limits,
+                        onDismiss,
+                        { err -> validationError = err }
+                    )
                 },
                 testTag = "save_trip_budget_button"
             )
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(onClick = onDismiss, enabled = !isSubmitting) {
                 Text("Cancel", color = SecondaryText)
             }
         }

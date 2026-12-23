@@ -126,6 +126,7 @@ fun PdfPlanPreviewSection(
     onRemoveMeal: (Int, String) -> Unit,
     onMoveMeal: (Int, Int, Int) -> Unit,
     onSaveTransport: (ExtractedTransport, Boolean) -> Unit,
+    onAssignTransportDay: (String, Int) -> Unit,
     onRemoveTransport: (String) -> Unit,
     onSaveAccommodation: (ExtractedAccommodation, Boolean) -> Unit,
     onRemoveAccommodation: (String) -> Unit,
@@ -608,10 +609,12 @@ fun PdfPlanPreviewSection(
                 item {
                     EditableTransportationCard(
                         transports = plan.transportation,
+                        availableDays = dayNumbers,
                         includeAsStops = uiState.includeTransportationAsStops,
                         onToggleIncludeAsStops = onToggleIncludeTransport,
                         onAddTransport = { editingTransport = null to true },
                         onEditTransport = { editingTransport = it to false },
+                        onAssignTransportDay = onAssignTransportDay,
                         onRemoveTransport = onRemoveTransport
                     )
                 }
@@ -635,6 +638,7 @@ fun PdfPlanPreviewSection(
                         plan = plan,
                         editingEstimateId = editingEstimateId,
                         transferBudget = uiState.transferEstimatedBudget,
+                        isExistingGroup = uiState.targetMode == com.example.viewmodel.ImportTargetMode.EXISTING_GROUP,
                         onToggleTransferBudget = onToggleTransferBudget,
                         onAddEstimateInline = {
                             val newId = onAddBlankEstimatedExpenseInline()
@@ -783,6 +787,7 @@ fun PdfPlanPreviewSection(
     editingTransport?.let { (existing, isNew) ->
         EditTransportDialog(
             existing = existing,
+            availableDays = dayNumbers,
             onDismiss = { editingTransport = null },
             onSave = { updated ->
                 onSaveTransport(updated, isNew)

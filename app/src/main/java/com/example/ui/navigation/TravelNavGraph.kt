@@ -190,14 +190,16 @@ fun TravelPlannerAuthenticatedApp(
                             user = currentUser,
                             uiState = dashboardState,
                             onRefresh = dashboardViewModel::refreshAll,
-                            onCreateGroup = { n, d, s, e, desc, lat, lon ->
-                                dashboardViewModel.createGroup(n, d, s, e, desc, lat, lon) { created ->
+                            onCreateGroup = { n, d, s, e, desc, lat, lon, onSuccess, onError ->
+                                dashboardViewModel.createGroup(n, d, s, e, desc, lat, lon, onError = onError) { created ->
+                                    onSuccess()
                                     navController.navigate(TravelRoutes.groupDetails(created.id))
                                 }
                             },
                             onSearchPlaces = dashboardViewModel::searchPlaces,
-                            onJoinGroup = { code ->
-                                dashboardViewModel.joinGroup(code) { joined ->
+                            onJoinGroup = { code, onSuccess, onError ->
+                                dashboardViewModel.joinGroup(code, onError = onError) { joined ->
+                                    onSuccess()
                                     navController.navigate(TravelRoutes.groupDetails(joined.id))
                                 }
                             },
@@ -237,14 +239,16 @@ fun TravelPlannerAuthenticatedApp(
                         GroupsScreen(
                             uiState = dashboardState,
                             onRefresh = dashboardViewModel::refreshAll,
-                            onCreateGroup = { n, d, s, e, desc, lat, lon ->
-                                dashboardViewModel.createGroup(n, d, s, e, desc, lat, lon) { created ->
+                            onCreateGroup = { n, d, s, e, desc, lat, lon, onSuccess, onError ->
+                                dashboardViewModel.createGroup(n, d, s, e, desc, lat, lon, onError = onError) { created ->
+                                    onSuccess()
                                     navController.navigate(TravelRoutes.groupDetails(created.id))
                                 }
                             },
                             onSearchPlaces = dashboardViewModel::searchPlaces,
-                            onJoinGroup = { code ->
-                                dashboardViewModel.joinGroup(code) { joined ->
+                            onJoinGroup = { code, onSuccess, onError ->
+                                dashboardViewModel.joinGroup(code, onError = onError) { joined ->
+                                    onSuccess()
                                     navController.navigate(TravelRoutes.groupDetails(joined.id))
                                 }
                             },

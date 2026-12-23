@@ -42,6 +42,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -104,6 +106,9 @@ fun PdfImportScreen(
         }
     }
 
+    BackHandler(enabled = uiState.step == PdfImportStep.EXTRACTING) {
+        viewModel.cancelExtraction()
+    }
     BackHandler(enabled = uiState.step == PdfImportStep.SELECT_GROUP && !uiState.isImporting) {
         viewModel.goToStep(PdfImportStep.PREVIEW)
     }
@@ -129,7 +134,8 @@ fun PdfImportScreen(
                 PdfImportStep.EXTRACTING -> {
                     PdfExtractionProgressContent(
                         fileName = uiState.selectedPdf?.fileName.orEmpty(),
-                        progressMessage = uiState.extractionProgressMessage
+                        progressMessage = uiState.extractionProgressMessage,
+                        onCancel = viewModel::cancelExtraction
                     )
                 }
 
@@ -175,6 +181,7 @@ fun PdfImportScreen(
                             onRemoveMeal = viewModel::removeMeal,
                             onMoveMeal = viewModel::moveMeal,
                             onSaveTransport = viewModel::saveTransport,
+                            onAssignTransportDay = viewModel::assignTransportDay,
                             onRemoveTransport = viewModel::removeTransport,
                             onSaveAccommodation = viewModel::saveAccommodation,
                             onRemoveAccommodation = viewModel::removeAccommodation,
@@ -223,6 +230,7 @@ fun PdfImportScreen(
         PdfImportConfirmationDialog(
             uiState = uiState,
             onSelectStrategy = viewModel::setConflictStrategy,
+            onToggleTransferBudget = viewModel::setTransferEstimatedBudget,
             onDismiss = viewModel::dismissConfirmDialog,
             onConfirm = viewModel::confirmAndExecuteImport
         )
@@ -444,7 +452,8 @@ private fun PdfSelectionStepContent(
 @Composable
 private fun PdfExtractionProgressContent(
     fileName: String,
-    progressMessage: String
+    progressMessage: String,
+    onCancel: () -> Unit
 ) {
     Column(
         modifier = Modifier
@@ -498,6 +507,13 @@ private fun PdfExtractionProgressContent(
                         modifier = Modifier.padding(12.dp)
                     )
                 }
+                Spacer(Modifier.height(16.dp))
+                SecondaryButton(
+                    text = "Cancel Extraction",
+                    onClick = onCancel,
+                    modifier = Modifier.fillMaxWidth(),
+                    testTag = "cancel_pdf_extraction_button"
+                )
             }
         }
     }
@@ -685,16 +701,24 @@ private fun PdfGroupSelectionStepContent(
 private fun PdfImportConfirmationDialog(
     uiState: PdfImportUiState,
     onSelectStrategy: (ImportConflictStrategy) -> Unit,
+    onToggleTransferBudget: (Boolean) -> Unit,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit
 ) {
     val plan = uiState.extractedPlan ?: return
-    val hasExisting = uiState.targetMode == ImportTargetMode.EXISTING_GROUP && uiState.existingGroupItinerary.isNotEmpty()
-    val targetLabel = if (uiState.targetMode == ImportTargetMode.CREATE_NEW_GROUP) {
-        "New Group: ${plan.tripName ?: plan.destination ?: "Imported Trip Plan"}"
+    val isExistingGroup = uiState.targetMode == ImportTargetMode.EXISTING_GROUP
+    val targetGroupObj = uiState.userGroups.firstOrNull { it.id == uiState.selectedGroupId }
+    val hasExisting = isExistingGroup && uiState.existingGroupItinerary.isNotEmpty()
+    val targetLabel = if (!isExistingGroup) {
+        uiState.createdGroupForRetry?.let { "New Group (created): ${it.name}" }
+            ?: "New Group: ${plan.tripName ?: plan.destination ?: "Imported Trip Plan"}"
     } else {
-        uiState.userGroups.firstOrNull { it.id == uiState.selectedGroupId }?.name ?: "Selected Group"
+        targetGroupObj?.name ?: "Selected Group"
     }
+    val budgetEstimate = plan.effectiveBudgetEstimate
+    val canSaveBudget = !isExistingGroup || targetGroupObj?.parsedUserRole?.canManageBudget() == true
+    val oldBudget = uiState.existingGroupBudget?.totalBudget ?: 0.0
+    val existingMemberLimitCount = uiState.existingGroupBudget?.memberLimits?.size ?: 0
 
     AlertDialog(
         onDismissRequest = { if (!uiState.isImporting) onDismiss() },
@@ -710,6 +734,22 @@ private fun PdfImportConfirmationDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                if (uiState.errorMessage != null) {
+                    ErrorBanner(message = uiState.errorMessage)
+                }
+                if (uiState.createdGroupForRetry != null) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = PrimaryIndigoSoft,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Retrying will reuse \"${uiState.createdGroupForRetry.name}\" instead of creating another group.",
+                            style = MaterialTheme.typography.labelSmall.copy(color = PrimaryIndigo),
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
                 Text(
                     text = "Destination: $targetLabel",
                     style = MaterialTheme.typography.labelLarge.copy(color = PrimaryIndigo)
@@ -718,6 +758,67 @@ private fun PdfImportConfirmationDialog(
                     text = "Ready to import ${plan.days.size} day(s), ${plan.totalActivitiesCount} activity stop(s), and ${plan.totalMealsCount} meal(s).",
                     style = MaterialTheme.typography.bodySmall.copy(color = MainText)
                 )
+
+                if (budgetEstimate != null && budgetEstimate > 0.0 && canSaveBudget && isExistingGroup) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = SurfaceSubtle,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Update Trip Budget",
+                                    style = MaterialTheme.typography.labelLarge.copy(color = MainText),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Switch(
+                                    checked = uiState.transferEstimatedBudget,
+                                    onCheckedChange = onToggleTransferBudget,
+                                    enabled = !uiState.isImporting,
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = CardBackground,
+                                        checkedTrackColor = PrimaryIndigo
+                                    ),
+                                    modifier = Modifier.testTag("pdf_confirm_transfer_budget_switch")
+                                )
+                            }
+                            if (uiState.transferEstimatedBudget) {
+                                Text(
+                                    text = "Current budget: ${if (oldBudget > 0.0) Formatters.formatCurrency(oldBudget) else "Not set"}",
+                                    style = MaterialTheme.typography.bodySmall.copy(color = SecondaryText)
+                                )
+                                Text(
+                                    text = "New budget: ${Formatters.formatCurrency(budgetEstimate)}",
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        color = PrimaryIndigo,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                )
+                                Text(
+                                    text = if (existingMemberLimitCount > 0) {
+                                        "Existing member limits ($existingMemberLimitCount) will be kept."
+                                    } else {
+                                        "Existing member limits will be kept."
+                                    },
+                                    style = MaterialTheme.typography.labelSmall.copy(color = SuccessGreen)
+                                )
+                            } else {
+                                Text(
+                                    text = "Off by default — current trip budget and member limits stay unchanged.",
+                                    style = MaterialTheme.typography.labelSmall.copy(color = SecondaryText)
+                                )
+                            }
+                        }
+                    }
+                }
 
                 if (hasExisting) {
                     Surface(
@@ -759,13 +860,13 @@ private fun PdfImportConfirmationDialog(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(10.dp))
-                                .clickable { onSelectStrategy(strategy) }
+                                .clickable(enabled = !uiState.isImporting) { onSelectStrategy(strategy) }
                                 .padding(vertical = 4.dp),
                             verticalAlignment = Alignment.Top
                         ) {
                             RadioButton(
                                 selected = uiState.conflictStrategy == strategy,
-                                onClick = { onSelectStrategy(strategy) },
+                                onClick = { if (!uiState.isImporting) onSelectStrategy(strategy) },
                                 colors = RadioButtonDefaults.colors(selectedColor = PrimaryIndigo)
                             )
                             Column(modifier = Modifier.padding(top = 8.dp)) {
@@ -785,7 +886,7 @@ private fun PdfImportConfirmationDialog(
         },
         confirmButton = {
             PrimaryButton(
-                text = "Import Now",
+                text = if (uiState.errorMessage != null) "Retry Import" else "Import Now",
                 isLoading = uiState.isImporting,
                 onClick = onConfirm,
                 testTag = "confirm_execute_pdf_import_button"

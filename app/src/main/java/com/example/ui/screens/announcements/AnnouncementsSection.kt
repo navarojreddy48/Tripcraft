@@ -35,16 +35,19 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import com.example.data.models.AnnouncementPriority
 import com.example.data.models.GroupAnnouncement
 import com.example.ui.components.BadgeTone
 import com.example.ui.components.EmptyStateCard
+import com.example.ui.components.ErrorBanner
 import com.example.ui.components.PrimaryButton
 import com.example.ui.components.SecondaryButton
 import com.example.ui.components.StatusPill
@@ -67,15 +70,15 @@ import com.example.viewmodel.GroupDetailUiState
 fun AnnouncementsSection(
     uiState: GroupDetailUiState,
     currentUserId: String,
-    onCreateAnnouncement: (String, String, AnnouncementPriority, Boolean) -> Unit,
-    onUpdateAnnouncement: (String, String, String, AnnouncementPriority, Boolean) -> Unit,
+    onCreateAnnouncement: (String, String, AnnouncementPriority, Boolean, () -> Unit, (String) -> Unit) -> Unit,
+    onUpdateAnnouncement: (String, String, String, AnnouncementPriority, Boolean, () -> Unit, (String) -> Unit) -> Unit,
     onDeleteAnnouncement: (String) -> Unit,
     onMarkRead: (String) -> Unit
 ) {
     val canManage = uiState.currentUserRole.canManageAnnouncements()
-    var showCreateDialog by remember { mutableStateOf(false) }
-    var editingAnnouncement by remember { mutableStateOf<GroupAnnouncement?>(null) }
-    var deletingAnnouncement by remember { mutableStateOf<GroupAnnouncement?>(null) }
+    var showCreateDialog by rememberSaveable { mutableStateOf(false) }
+    var editingAnnouncementId by rememberSaveable { mutableStateOf<String?>(null) }
+    var deletingAnnouncementId by rememberSaveable { mutableStateOf<String?>(null) }
 
     LazyColumn(
         modifier = Modifier
@@ -145,7 +148,7 @@ fun AnnouncementsSection(
                         }
                         if (canManage) {
                             Row {
-                                IconButton(onClick = { editingAnnouncement = ann }) {
+                                IconButton(onClick = { editingAnnouncementId = ann.id }) {
                                     Icon(
                                         imageVector = Icons.Outlined.Edit,
                                         contentDescription = "Edit announcement",
@@ -153,7 +156,7 @@ fun AnnouncementsSection(
                                         modifier = Modifier.size(20.dp)
                                     )
                                 }
-                                IconButton(onClick = { deletingAnnouncement = ann }) {
+                                IconButton(onClick = { deletingAnnouncementId = ann.id }) {
                                     Icon(
                                         imageVector = Icons.Outlined.DeleteOutline,
                                         contentDescription = "Delete announcement",
@@ -225,28 +228,34 @@ fun AnnouncementsSection(
     if (showCreateDialog) {
         AnnouncementEditorDialog(
             initial = null,
+            isSubmitting = uiState.isBusy,
             onDismiss = { showCreateDialog = false },
-            onSave = { title, desc, priority, pinned ->
-                onCreateAnnouncement(title, desc, priority, pinned)
-                showCreateDialog = false
+            onSave = { title, desc, priority, pinned, onSuccess, onError ->
+                onCreateAnnouncement(title, desc, priority, pinned, onSuccess, onError)
             }
         )
     }
 
+    val editingAnnouncement = remember(editingAnnouncementId, uiState.announcements) {
+        editingAnnouncementId?.let { id -> uiState.announcements.firstOrNull { it.id == id } }
+    }
     editingAnnouncement?.let { existing ->
         AnnouncementEditorDialog(
             initial = existing,
-            onDismiss = { editingAnnouncement = null },
-            onSave = { title, desc, priority, pinned ->
-                onUpdateAnnouncement(existing.id, title, desc, priority, pinned)
-                editingAnnouncement = null
+            isSubmitting = uiState.isBusy,
+            onDismiss = { editingAnnouncementId = null },
+            onSave = { title, desc, priority, pinned, onSuccess, onError ->
+                onUpdateAnnouncement(existing.id, title, desc, priority, pinned, onSuccess, onError)
             }
         )
     }
 
+    val deletingAnnouncement = remember(deletingAnnouncementId, uiState.announcements) {
+        deletingAnnouncementId?.let { id -> uiState.announcements.firstOrNull { it.id == id } }
+    }
     deletingAnnouncement?.let { target ->
         AlertDialog(
-            onDismissRequest = { deletingAnnouncement = null },
+            onDismissRequest = { deletingAnnouncementId = null },
             containerColor = CardBackground,
             title = { Text("Delete Announcement?", color = MainText, fontWeight = FontWeight.Bold) },
             text = { Text("Remove \"${target.title}\" for all group members?", color = SecondaryText) },
@@ -254,14 +263,14 @@ fun AnnouncementsSection(
                 TextButton(
                     onClick = {
                         onDeleteAnnouncement(target.id)
-                        deletingAnnouncement = null
+                        deletingAnnouncementId = null
                     }
                 ) {
                     Text("Delete", color = DangerRed, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { deletingAnnouncement = null }) {
+                TextButton(onClick = { deletingAnnouncementId = null }) {
                     Text("Cancel", color = SecondaryText)
                 }
             }
@@ -272,16 +281,24 @@ fun AnnouncementsSection(
 @Composable
 private fun AnnouncementEditorDialog(
     initial: GroupAnnouncement?,
+    isSubmitting: Boolean,
     onDismiss: () -> Unit,
-    onSave: (String, String, AnnouncementPriority, Boolean) -> Unit
+    onSave: (String, String, AnnouncementPriority, Boolean, () -> Unit, (String) -> Unit) -> Unit
 ) {
-    var title by remember { mutableStateOf(initial?.title.orEmpty()) }
-    var description by remember { mutableStateOf(initial?.description.orEmpty()) }
-    var priority by remember { mutableStateOf(initial?.parsedPriority ?: AnnouncementPriority.NORMAL) }
-    var pinned by remember { mutableStateOf(initial?.pinned ?: false) }
+    val key = initial?.id ?: "new"
+    var title by rememberSaveable(key) { mutableStateOf(initial?.title.orEmpty()) }
+    var description by rememberSaveable(key) { mutableStateOf(initial?.description.orEmpty()) }
+    var priorityName by rememberSaveable(key) { mutableStateOf((initial?.parsedPriority ?: AnnouncementPriority.NORMAL).name) }
+    val priority = AnnouncementPriority.entries.firstOrNull { it.name == priorityName } ?: AnnouncementPriority.NORMAL
+    var pinned by rememberSaveable(key) { mutableStateOf(initial?.pinned ?: false) }
+    var errorText by rememberSaveable(key) { mutableStateOf<String?>(null) }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isSubmitting) onDismiss() },
+        properties = DialogProperties(
+            dismissOnBackPress = !isSubmitting,
+            dismissOnClickOutside = !isSubmitting
+        ),
         containerColor = CardBackground,
         title = {
             Text(
@@ -291,16 +308,19 @@ private fun AnnouncementEditorDialog(
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (errorText != null) {
+                    ErrorBanner(message = errorText!!, onDismiss = { errorText = null })
+                }
                 TravelTextField(
                     value = title,
-                    onValueChange = { title = it },
+                    onValueChange = { title = it; errorText = null },
                     label = "Title",
                     placeholder = "e.g., Airport Pickup at 6:00 AM",
                     testTag = "announcement_title_input"
                 )
                 TravelTextField(
                     value = description,
-                    onValueChange = { description = it },
+                    onValueChange = { description = it; errorText = null },
                     label = "Message",
                     placeholder = "Provide full details for your travel group",
                     singleLine = false,
@@ -315,7 +335,7 @@ private fun AnnouncementEditorDialog(
                     items(AnnouncementPriority.entries) { p ->
                         FilterChip(
                             selected = priority == p,
-                            onClick = { priority = p },
+                            onClick = { priorityName = p.name },
                             label = { Text(p.label) },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = PrimaryIndigoSoft,
@@ -344,13 +364,24 @@ private fun AnnouncementEditorDialog(
         confirmButton = {
             PrimaryButton(
                 text = if (initial == null) "Post" else "Update",
-                enabled = title.isNotBlank() && description.isNotBlank(),
-                onClick = { onSave(title, description, priority, pinned) },
+                isLoading = isSubmitting,
+                enabled = !isSubmitting && title.isNotBlank() && description.isNotBlank(),
+                onClick = {
+                    errorText = null
+                    onSave(
+                        title,
+                        description,
+                        priority,
+                        pinned,
+                        onDismiss,
+                        { err -> errorText = err }
+                    )
+                },
                 testTag = "save_announcement_button"
             )
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel", color = SecondaryText) }
+            TextButton(onClick = onDismiss, enabled = !isSubmitting) { Text("Cancel", color = SecondaryText) }
         }
     )
 }

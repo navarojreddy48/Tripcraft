@@ -41,6 +41,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -88,8 +89,8 @@ fun DashboardScreen(
     user: UserProfile?,
     uiState: DashboardUiState,
     onRefresh: () -> Unit,
-    onCreateGroup: (String, String, String, String, String, Double?, Double?) -> Unit,
-    onJoinGroup: (String) -> Unit,
+    onCreateGroup: (String, String, String, String, String, Double?, Double?, () -> Unit, (String) -> Unit) -> Unit,
+    onJoinGroup: (String, () -> Unit, (String) -> Unit) -> Unit,
     onOpenGroup: (String) -> Unit,
     onNavigateToGroups: () -> Unit,
     onNavigateToExpenses: () -> Unit,
@@ -101,8 +102,8 @@ fun DashboardScreen(
     onImportFromPdf: () -> Unit = {},
     onClearFeedback: () -> Unit = {}
 ) {
-    var showCreateDialog by remember { mutableStateOf(false) }
-    var showJoinDialog by remember { mutableStateOf(false) }
+    var showCreateDialog by rememberSaveable { mutableStateOf(false) }
+    var showJoinDialog by rememberSaveable { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier
@@ -374,9 +375,8 @@ fun DashboardScreen(
             isSubmitting = uiState.isSubmittingAction,
             onSearchPlaces = onSearchPlaces,
             onDismiss = { showCreateDialog = false },
-            onCreate = { name, destination, start, end, desc, lat, lon ->
-                onCreateGroup(name, destination, start, end, desc, lat, lon)
-                showCreateDialog = false
+            onCreate = { name, destination, start, end, desc, lat, lon, onSuccess, onError ->
+                onCreateGroup(name, destination, start, end, desc, lat, lon, onSuccess, onError)
             },
             onImportFromPdf = {
                 showCreateDialog = false
@@ -389,9 +389,8 @@ fun DashboardScreen(
         JoinGroupDialog(
             isSubmitting = uiState.isSubmittingAction,
             onDismiss = { showJoinDialog = false },
-            onJoin = { code ->
-                onJoinGroup(code)
-                showJoinDialog = false
+            onJoin = { code, onSuccess, onError ->
+                onJoinGroup(code, onSuccess, onError)
             }
         )
     }

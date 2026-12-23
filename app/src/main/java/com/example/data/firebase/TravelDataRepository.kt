@@ -97,7 +97,13 @@ interface TravelDataRepository {
     suspend fun deleteExpenseComment(groupId: String, expenseId: String, commentId: String): Result<Unit>
 
     // Trip Budget
-    suspend fun saveTripBudget(groupId: String, totalBudget: Double, memberLimits: Map<String, Double>): Result<Unit>
+    suspend fun getGroupBudgetSnapshot(groupId: String): Result<TripBudget?>
+    suspend fun saveTripBudget(
+        groupId: String,
+        totalBudget: Double,
+        memberLimits: Map<String, Double>,
+        preserveMemberLimits: Boolean = false
+    ): Result<Unit>
 
     // Settlements
     suspend fun createSettlement(groupId: String, request: CreateSettlementRequest): Result<Settlement>

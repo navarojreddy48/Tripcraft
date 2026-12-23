@@ -2,6 +2,7 @@ package com.example.viewmodel
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.firebase.FirestoreWriteHelper
 import com.example.data.firebase.OperationType
 import com.example.data.firebase.TravelDataRepository
 import com.example.data.firebase.handleFirestoreError
@@ -139,6 +140,16 @@ class GroupDetailViewModel(
         viewModelScope.launch {
             repository.syncStatus.collect { sync ->
                 _uiState.update { it.copy(syncStatus = sync) }
+            }
+        }
+        viewModelScope.launch {
+            FirestoreWriteHelper.syncRejectionEvents.collect { msg ->
+                _uiState.update { it.copy(errorMessage = msg) }
+            }
+        }
+        viewModelScope.launch {
+            FirestoreWriteHelper.queuedOfflineEvents.collect { msg ->
+                _uiState.update { it.copy(successMessage = msg) }
             }
         }
     }
@@ -509,16 +520,24 @@ class GroupDetailViewModel(
         }
     }
 
-    fun updateGroup(request: UpdateGroupRequest, onSuccess: () -> Unit = {}) {
+    fun updateGroup(
+        request: UpdateGroupRequest,
+        onError: (String) -> Unit = {},
+        onSuccess: () -> Unit = {}
+    ) {
         val groupId = _uiState.value.groupId
         if (!_uiState.value.currentUserRole.canCompleteTrip()) {
-            _uiState.update { it.copy(errorMessage = "Only the group Admin can edit trip details.") }
+            val msg = "Only the group Admin can edit trip details."
+            _uiState.update { it.copy(errorMessage = msg) }
+            onError(msg)
             return
         }
         val effectiveStart = request.startDate ?: _uiState.value.group?.startDate.orEmpty()
         val effectiveEnd = request.endDate ?: _uiState.value.group?.endDate.orEmpty()
         if (Formatters.isEndDateBeforeStartDate(effectiveStart, effectiveEnd)) {
-            _uiState.update { it.copy(errorMessage = "End date cannot be earlier than start date.") }
+            val msg = "End date cannot be earlier than start date."
+            _uiState.update { it.copy(errorMessage = msg) }
+            onError(msg)
             return
         }
         viewModelScope.launch {
@@ -529,18 +548,20 @@ class GroupDetailViewModel(
                     _uiState.update {
                         it.copy(
                             isBusy = false,
-                            successMessage = "Trip details updated."
+                            successMessage = FirestoreWriteHelper.successMessage("Trip details updated.", it.isOnline)
                         )
                     }
                     onSuccess()
                 }
                 .onFailure { err ->
+                    val msg = err.message ?: "Could not update trip details."
                     _uiState.update {
                         it.copy(
                             isBusy = false,
-                            errorMessage = err.message ?: "Could not update trip details."
+                            errorMessage = msg
                         )
                     }
+                    onError(msg)
                 }
         }
     }
@@ -572,14 +593,23 @@ class GroupDetailViewModel(
 
     // --- Trip Budget ---
 
-    fun saveTripBudget(totalBudget: Double, memberLimits: Map<String, Double>) {
+    fun saveTripBudget(
+        totalBudget: Double,
+        memberLimits: Map<String, Double>,
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
         val groupId = _uiState.value.groupId
         if (!_uiState.value.currentUserRole.canManageBudget()) {
-            _uiState.update { it.copy(errorMessage = "Only the group Admin can configure trip budgets.") }
+            val msg = "Only the group Admin can configure trip budgets."
+            _uiState.update { it.copy(errorMessage = msg) }
+            onError(msg)
             return
         }
         if (totalBudget < 0.0) {
-            _uiState.update { it.copy(errorMessage = "Trip budget must be 0 or greater.") }
+            val msg = "Trip budget must be 0 or greater."
+            _uiState.update { it.copy(errorMessage = msg) }
+            onError(msg)
             return
         }
         viewModelScope.launch {
@@ -589,12 +619,18 @@ class GroupDetailViewModel(
                     _uiState.update {
                         it.copy(
                             isBusy = false,
-                            successMessage = "Trip budget saved (${Formatters.formatCurrency(totalBudget)})."
+                            successMessage = FirestoreWriteHelper.successMessage(
+                                "Trip budget saved (${Formatters.formatCurrency(totalBudget)}).",
+                                it.isOnline
+                            )
                         )
                     }
+                    onSuccess()
                 }
                 .onFailure { err ->
-                    _uiState.update { it.copy(isBusy = false, errorMessage = err.message) }
+                    val msg = err.message ?: "Could not save trip budget."
+                    _uiState.update { it.copy(isBusy = false, errorMessage = msg) }
+                    onError(msg)
                 }
         }
     }
@@ -694,12 +730,16 @@ class GroupDetailViewModel(
         category: ExpenseCategory,
         paidById: String,
         splitBetweenIds: List<String>,
-        receiptDraft: ReceiptAttachmentDraft? = null
+        receiptDraft: ReceiptAttachmentDraft? = null,
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {}
     ) {
         val groupId = _uiState.value.groupId
         if (_uiState.value.isSubmittingExpense) return
         if (description.isBlank() || amount <= 0.0 || splitBetweenIds.isEmpty()) {
-            _uiState.update { it.copy(errorMessage = "Provide a description, valid ₹ amount, and at least one member to split with.") }
+            val msg = "Provide a description, valid ₹ amount, and at least one member to split with."
+            _uiState.update { it.copy(errorMessage = msg) }
+            onError(msg)
             return
         }
         viewModelScope.launch {
@@ -720,11 +760,17 @@ class GroupDetailViewModel(
                     it.copy(
                         isBusy = false,
                         isSubmittingExpense = false,
-                        successMessage = "Expense submitted (${Formatters.formatCurrency(exp.amount)} • ${exp.parsedStatus.label})."
+                        successMessage = FirestoreWriteHelper.successMessage(
+                            "Expense submitted (${Formatters.formatCurrency(exp.amount)} • ${exp.parsedStatus.label}).",
+                            it.isOnline
+                        )
                     )
                 }
+                onSuccess()
             }.onFailure { err ->
-                _uiState.update { it.copy(isBusy = false, isSubmittingExpense = false, errorMessage = err.message) }
+                val msg = err.message ?: "Failed to submit expense."
+                _uiState.update { it.copy(isBusy = false, isSubmittingExpense = false, errorMessage = msg) }
+                onError(msg)
             }
         }
     }
@@ -749,7 +795,12 @@ class GroupDetailViewModel(
             _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
             repository.approveExpense(groupId, expenseId)
                 .onSuccess {
-                    _uiState.update { it.copy(isBusy = false, successMessage = "Expense approved and balances updated.") }
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            successMessage = FirestoreWriteHelper.successMessage("Expense approved and balances updated.", it.isOnline)
+                        )
+                    }
                 }
                 .onFailure { err ->
                     _uiState.update { it.copy(isBusy = false, errorMessage = err.message) }
@@ -757,20 +808,35 @@ class GroupDetailViewModel(
         }
     }
 
-    fun rejectExpense(expenseId: String, reason: String) {
+    fun rejectExpense(
+        expenseId: String,
+        reason: String,
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
         val groupId = _uiState.value.groupId
         if (!_uiState.value.currentUserRole.canVerifyExpenses()) {
-            _uiState.update { it.copy(errorMessage = "Only Admin or Co-admin can reject expenses.") }
+            val msg = "Only Admin or Co-admin can reject expenses."
+            _uiState.update { it.copy(errorMessage = msg) }
+            onError(msg)
             return
         }
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
             repository.rejectExpense(groupId, expenseId, reason.ifBlank { "Rejected during review" })
                 .onSuccess {
-                    _uiState.update { it.copy(isBusy = false, successMessage = "Expense rejected.") }
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            successMessage = FirestoreWriteHelper.successMessage("Expense rejected.", it.isOnline)
+                        )
+                    }
+                    onSuccess()
                 }
                 .onFailure { err ->
-                    _uiState.update { it.copy(isBusy = false, errorMessage = err.message) }
+                    val msg = err.message ?: "Failed to reject expense."
+                    _uiState.update { it.copy(isBusy = false, errorMessage = msg) }
+                    onError(msg)
                 }
         }
     }
@@ -857,14 +923,26 @@ class GroupDetailViewModel(
         _uiState.update { it.copy(activeCommentsExpense = null, activeExpenseComments = emptyList()) }
     }
 
-    fun addExpenseComment(expenseId: String, text: String) {
+    fun addExpenseComment(
+        expenseId: String,
+        text: String,
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
         val groupId = _uiState.value.groupId
         if (text.isBlank()) return
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true, errorMessage = null) }
             repository.addExpenseComment(groupId, expenseId, text)
-                .onSuccess { _uiState.update { it.copy(isBusy = false) } }
-                .onFailure { err -> _uiState.update { it.copy(isBusy = false, errorMessage = err.message) } }
+                .onSuccess {
+                    _uiState.update { it.copy(isBusy = false) }
+                    onSuccess()
+                }
+                .onFailure { err ->
+                    val msg = err.message ?: "Could not post comment."
+                    _uiState.update { it.copy(isBusy = false, errorMessage = msg) }
+                    onError(msg)
+                }
         }
     }
 
@@ -891,10 +969,19 @@ class GroupDetailViewModel(
 
     // --- Settlements ---
 
-    fun createSettlement(fromUserId: String, toUserId: String, amount: Double, note: String) {
+    fun createSettlement(
+        fromUserId: String,
+        toUserId: String,
+        amount: Double,
+        note: String,
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
         val groupId = _uiState.value.groupId
         if (fromUserId == toUserId || amount <= 0.0) {
-            _uiState.update { it.copy(errorMessage = "Select two different members and enter a valid ₹ settlement amount.") }
+            val msg = "Select two different members and enter a valid ₹ settlement amount."
+            _uiState.update { it.copy(errorMessage = msg) }
+            onError(msg)
             return
         }
         viewModelScope.launch {
@@ -903,9 +990,20 @@ class GroupDetailViewModel(
                 groupId,
                 CreateSettlementRequest(fromUserId, toUserId, amount, note.trim())
             ).onSuccess {
-                _uiState.update { it.copy(isBusy = false, successMessage = "Settlement recorded and awaiting confirmation.") }
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        successMessage = FirestoreWriteHelper.successMessage(
+                            "Settlement recorded and awaiting confirmation.",
+                            it.isOnline
+                        )
+                    )
+                }
+                onSuccess()
             }.onFailure { err ->
-                _uiState.update { it.copy(isBusy = false, errorMessage = err.message) }
+                val msg = err.message ?: "Failed to record settlement."
+                _uiState.update { it.copy(isBusy = false, errorMessage = msg) }
+                onError(msg)
             }
         }
     }
@@ -991,15 +1089,21 @@ class GroupDetailViewModel(
         durationMinutes: Int,
         type: ItineraryItemType,
         latitude: Double? = null,
-        longitude: Double? = null
+        longitude: Double? = null,
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {}
     ) {
         val groupId = _uiState.value.groupId
         if (!_uiState.value.currentUserRole.canManageItineraryAndMovement()) {
-            _uiState.update { it.copy(errorMessage = "Only Admin or Co-admin can modify the itinerary.") }
+            val msg = "Only Admin or Co-admin can modify the itinerary."
+            _uiState.update { it.copy(errorMessage = msg) }
+            onError(msg)
             return
         }
         if (title.isBlank()) {
-            _uiState.update { it.copy(errorMessage = "Enter a title for the stop or meal.") }
+            val msg = "Enter a title for the stop or meal."
+            _uiState.update { it.copy(errorMessage = msg) }
+            onError(msg)
             return
         }
         viewModelScope.launch {
@@ -1018,27 +1122,50 @@ class GroupDetailViewModel(
                     longitude = longitude
                 )
             ).onSuccess {
-                _uiState.update { it.copy(isBusy = false, successMessage = "${type.label} added to Day $dayNumber.") }
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        successMessage = FirestoreWriteHelper.successMessage("${type.label} added to Day $dayNumber.", it.isOnline)
+                    )
+                }
+                onSuccess()
             }.onFailure { err ->
-                _uiState.update { it.copy(isBusy = false, errorMessage = err.message) }
+                val msg = err.message ?: "Failed to add itinerary item."
+                _uiState.update { it.copy(isBusy = false, errorMessage = msg) }
+                onError(msg)
             }
         }
     }
 
-    fun updateItineraryItem(itemId: String, request: UpdateItineraryItemRequest) {
+    fun updateItineraryItem(
+        itemId: String,
+        request: UpdateItineraryItemRequest,
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
         val groupId = _uiState.value.groupId
         if (!_uiState.value.currentUserRole.canManageItineraryAndMovement()) {
-            _uiState.update { it.copy(errorMessage = "Only Admin or Co-admin can update itinerary entries.") }
+            val msg = "Only Admin or Co-admin can update itinerary entries."
+            _uiState.update { it.copy(errorMessage = msg) }
+            onError(msg)
             return
         }
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
             repository.updateItineraryItem(groupId, itemId, request)
                 .onSuccess {
-                    _uiState.update { it.copy(isBusy = false, successMessage = "Itinerary updated.") }
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            successMessage = FirestoreWriteHelper.successMessage("Itinerary updated.", it.isOnline)
+                        )
+                    }
+                    onSuccess()
                 }
                 .onFailure { err ->
-                    _uiState.update { it.copy(isBusy = false, errorMessage = err.message) }
+                    val msg = err.message ?: "Failed to update itinerary item."
+                    _uiState.update { it.copy(isBusy = false, errorMessage = msg) }
+                    onError(msg)
                 }
         }
     }
@@ -1072,32 +1199,75 @@ class GroupDetailViewModel(
 
     // --- Group Announcements ---
 
-    fun createAnnouncement(title: String, description: String, priority: AnnouncementPriority, pinned: Boolean) {
+    fun createAnnouncement(
+        title: String,
+        description: String,
+        priority: AnnouncementPriority,
+        pinned: Boolean,
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
         val groupId = _uiState.value.groupId
         if (!_uiState.value.currentUserRole.canManageAnnouncements()) {
-            _uiState.update { it.copy(errorMessage = "Only Admin or Co-admin can post announcements.") }
+            val msg = "Only Admin or Co-admin can post announcements."
+            _uiState.update { it.copy(errorMessage = msg) }
+            onError(msg)
             return
         }
         if (title.isBlank() || description.isBlank()) {
-            _uiState.update { it.copy(errorMessage = "Enter a title and message for the announcement.") }
+            val msg = "Enter a title and message for the announcement."
+            _uiState.update { it.copy(errorMessage = msg) }
+            onError(msg)
             return
         }
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
             repository.createAnnouncement(groupId, title, description, priority, pinned)
-                .onSuccess { _uiState.update { it.copy(isBusy = false, successMessage = "Announcement posted.") } }
-                .onFailure { err -> _uiState.update { it.copy(isBusy = false, errorMessage = err.message) } }
+                .onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            successMessage = FirestoreWriteHelper.successMessage("Announcement posted.", it.isOnline)
+                        )
+                    }
+                    onSuccess()
+                }
+                .onFailure { err ->
+                    val msg = err.message ?: "Failed to post announcement."
+                    _uiState.update { it.copy(isBusy = false, errorMessage = msg) }
+                    onError(msg)
+                }
         }
     }
 
-    fun updateAnnouncement(id: String, title: String, description: String, priority: AnnouncementPriority, pinned: Boolean) {
+    fun updateAnnouncement(
+        id: String,
+        title: String,
+        description: String,
+        priority: AnnouncementPriority,
+        pinned: Boolean,
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
         val groupId = _uiState.value.groupId
         if (!_uiState.value.currentUserRole.canManageAnnouncements()) return
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
             repository.updateAnnouncement(groupId, id, title, description, priority, pinned)
-                .onSuccess { _uiState.update { it.copy(isBusy = false, successMessage = "Announcement updated.") } }
-                .onFailure { err -> _uiState.update { it.copy(isBusy = false, errorMessage = err.message) } }
+                .onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            successMessage = FirestoreWriteHelper.successMessage("Announcement updated.", it.isOnline)
+                        )
+                    }
+                    onSuccess()
+                }
+                .onFailure { err ->
+                    val msg = err.message ?: "Failed to update announcement."
+                    _uiState.update { it.copy(isBusy = false, errorMessage = msg) }
+                    onError(msg)
+                }
         }
     }
 
@@ -1127,22 +1297,40 @@ class GroupDetailViewModel(
         assignedToUid: String,
         assignedToName: String,
         dueDate: String,
-        priority: TaskPriority
+        priority: TaskPriority,
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {}
     ) {
         val groupId = _uiState.value.groupId
         if (!_uiState.value.currentUserRole.canManageTasks()) {
-            _uiState.update { it.copy(errorMessage = "Only Admin or Co-admin can create tasks.") }
+            val msg = "Only Admin or Co-admin can create tasks."
+            _uiState.update { it.copy(errorMessage = msg) }
+            onError(msg)
             return
         }
         if (title.isBlank() || assignedToUid.isBlank()) {
-            _uiState.update { it.copy(errorMessage = "Provide a task title and assign a group member.") }
+            val msg = "Provide a task title and assign a group member."
+            _uiState.update { it.copy(errorMessage = msg) }
+            onError(msg)
             return
         }
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
             repository.createTask(groupId, title, description, assignedToUid, assignedToName, dueDate, priority)
-                .onSuccess { _uiState.update { it.copy(isBusy = false, successMessage = "Task assigned to $assignedToName.") } }
-                .onFailure { err -> _uiState.update { it.copy(isBusy = false, errorMessage = err.message) } }
+                .onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            successMessage = FirestoreWriteHelper.successMessage("Task assigned to $assignedToName.", it.isOnline)
+                        )
+                    }
+                    onSuccess()
+                }
+                .onFailure { err ->
+                    val msg = err.message ?: "Failed to create task."
+                    _uiState.update { it.copy(isBusy = false, errorMessage = msg) }
+                    onError(msg)
+                }
         }
     }
 
@@ -1174,22 +1362,40 @@ class GroupDetailViewModel(
         relationship: String,
         phoneNumber: String,
         description: String,
-        isPrimary: Boolean
+        isPrimary: Boolean,
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {}
     ) {
         val groupId = _uiState.value.groupId
         if (!_uiState.value.currentUserRole.canManageEmergencyContacts()) {
-            _uiState.update { it.copy(errorMessage = "Only the group Admin can manage emergency contacts.") }
+            val msg = "Only the group Admin can manage emergency contacts."
+            _uiState.update { it.copy(errorMessage = msg) }
+            onError(msg)
             return
         }
         if (name.isBlank() || phoneNumber.isBlank()) {
-            _uiState.update { it.copy(errorMessage = "Enter contact name and phone number.") }
+            val msg = "Enter contact name and phone number."
+            _uiState.update { it.copy(errorMessage = msg) }
+            onError(msg)
             return
         }
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
             repository.addEmergencyContact(groupId, name, relationship, phoneNumber, description, isPrimary)
-                .onSuccess { _uiState.update { it.copy(isBusy = false, successMessage = "Emergency contact added.") } }
-                .onFailure { err -> _uiState.update { it.copy(isBusy = false, errorMessage = err.message) } }
+                .onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            successMessage = FirestoreWriteHelper.successMessage("Emergency contact added.", it.isOnline)
+                        )
+                    }
+                    onSuccess()
+                }
+                .onFailure { err ->
+                    val msg = err.message ?: "Failed to add contact."
+                    _uiState.update { it.copy(isBusy = false, errorMessage = msg) }
+                    onError(msg)
+                }
         }
     }
 
@@ -1199,15 +1405,29 @@ class GroupDetailViewModel(
         relationship: String,
         phoneNumber: String,
         description: String,
-        isPrimary: Boolean
+        isPrimary: Boolean,
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {}
     ) {
         val groupId = _uiState.value.groupId
         if (!_uiState.value.currentUserRole.canManageEmergencyContacts()) return
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
             repository.updateEmergencyContact(groupId, contactId, name, relationship, phoneNumber, description, isPrimary)
-                .onSuccess { _uiState.update { it.copy(isBusy = false, successMessage = "Emergency contact updated.") } }
-                .onFailure { err -> _uiState.update { it.copy(isBusy = false, errorMessage = err.message) } }
+                .onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            successMessage = FirestoreWriteHelper.successMessage("Emergency contact updated.", it.isOnline)
+                        )
+                    }
+                    onSuccess()
+                }
+                .onFailure { err ->
+                    val msg = err.message ?: "Failed to update contact."
+                    _uiState.update { it.copy(isBusy = false, errorMessage = msg) }
+                    onError(msg)
+                }
         }
     }
 
@@ -1340,22 +1560,34 @@ class GroupDetailViewModel(
         options: List<String>,
         allowMultiple: Boolean,
         closesAtMillis: Long = 0L,
-        resultsVisibility: PollResultsVisibility = PollResultsVisibility.ALWAYS
+        resultsVisibility: PollResultsVisibility = PollResultsVisibility.ALWAYS,
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {}
     ) {
         val groupId = _uiState.value.groupId
         val cleanedOptions = options.map { it.trim() }.filter { it.isNotEmpty() }
         if (question.isBlank() || cleanedOptions.size < 2) {
-            _uiState.update { it.copy(errorMessage = "Enter a poll question and at least 2 options.") }
+            val msg = "Enter a poll question and at least 2 options."
+            _uiState.update { it.copy(errorMessage = msg) }
+            onError(msg)
             return
         }
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
             repository.createPoll(groupId, question, cleanedOptions, allowMultiple, closesAtMillis, resultsVisibility)
                 .onSuccess {
-                    _uiState.update { it.copy(isBusy = false, successMessage = "Poll created.") }
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            successMessage = FirestoreWriteHelper.successMessage("Poll created.", it.isOnline)
+                        )
+                    }
+                    onSuccess()
                 }
                 .onFailure { err ->
-                    _uiState.update { it.copy(isBusy = false, errorMessage = err.message) }
+                    val msg = err.message ?: "Failed to create poll."
+                    _uiState.update { it.copy(isBusy = false, errorMessage = msg) }
+                    onError(msg)
                 }
         }
     }

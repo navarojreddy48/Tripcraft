@@ -30,12 +30,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import com.example.data.models.GroupMember
 import com.example.data.models.GroupRole
 import com.example.data.models.MemberBalance
@@ -70,14 +72,14 @@ fun SettlementsSection(
     currentUserRole: GroupRole,
     confirmingIds: Set<String>,
     isBusy: Boolean,
-    onCreateSettlement: (String, String, Double, String) -> Unit,
+    onCreateSettlement: (String, String, Double, String, () -> Unit, (String) -> Unit) -> Unit,
     onConfirmSettlement: (String) -> Unit,
     onCancelSettlement: (String) -> Unit = {}
 ) {
-    var showCreateDialog by remember { mutableStateOf(false) }
-    var prefillFromId by remember { mutableStateOf<String?>(null) }
-    var prefillToId by remember { mutableStateOf<String?>(null) }
-    var prefillAmount by remember { mutableStateOf("") }
+    var showCreateDialog by rememberSaveable { mutableStateOf(false) }
+    var prefillFromId by rememberSaveable { mutableStateOf<String?>(null) }
+    var prefillToId by rememberSaveable { mutableStateOf<String?>(null) }
+    var prefillAmount by rememberSaveable { mutableStateOf("") }
 
     val pendingSettlements = remember(settlements) { settlements.filterNot { it.isCompleted } }
     val completedSettlements = remember(settlements) { settlements.filter { it.isCompleted } }
@@ -340,9 +342,8 @@ fun SettlementsSection(
             initialAmount = prefillAmount,
             isSubmitting = isBusy,
             onDismiss = { showCreateDialog = false },
-            onSubmit = { fromId, toId, amount, note ->
-                onCreateSettlement(fromId, toId, amount, note)
-                showCreateDialog = false
+            onSubmit = { fromId, toId, amount, note, onSuccess, onError ->
+                onCreateSettlement(fromId, toId, amount, note, onSuccess, onError)
             }
         )
     }
@@ -357,16 +358,20 @@ private fun CreateSettlementDialog(
     initialAmount: String,
     isSubmitting: Boolean,
     onDismiss: () -> Unit,
-    onSubmit: (String, String, Double, String) -> Unit
+    onSubmit: (String, String, Double, String, () -> Unit, (String) -> Unit) -> Unit
 ) {
-    var fromId by remember { mutableStateOf(initialFromId) }
-    var toId by remember { mutableStateOf(initialToId) }
-    var amountText by remember { mutableStateOf(initialAmount) }
-    var note by remember { mutableStateOf("") }
-    var errorText by remember { mutableStateOf<String?>(null) }
+    var fromId by rememberSaveable(initialFromId) { mutableStateOf(initialFromId) }
+    var toId by rememberSaveable(initialToId) { mutableStateOf(initialToId) }
+    var amountText by rememberSaveable(initialAmount) { mutableStateOf(initialAmount) }
+    var note by rememberSaveable { mutableStateOf("") }
+    var errorText by rememberSaveable { mutableStateOf<String?>(null) }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isSubmitting) onDismiss() },
+        properties = DialogProperties(
+            dismissOnBackPress = !isSubmitting,
+            dismissOnClickOutside = !isSubmitting
+        ),
         containerColor = CardBackground,
         title = {
             Text(
@@ -379,7 +384,7 @@ private fun CreateSettlementDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                if (errorText != null) ErrorBanner(message = errorText!!)
+                if (errorText != null) ErrorBanner(message = errorText!!, onDismiss = { errorText = null })
 
                 Text("Paid By", style = MaterialTheme.typography.labelLarge.copy(color = MainText))
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -432,20 +437,31 @@ private fun CreateSettlementDialog(
             PrimaryButton(
                 text = "Create Settlement",
                 isLoading = isSubmitting,
+                enabled = !isSubmitting,
                 onClick = {
                     when {
                         fromId.isBlank() || toId.isBlank() || fromId == toId ->
                             errorText = "Select two different group members."
                         !ValidationUtils.isValidAmount(amountText) ->
                             errorText = "Enter a valid settlement amount."
-                        else -> onSubmit(fromId, toId, amountText.toDouble(), note)
+                        else -> {
+                            errorText = null
+                            onSubmit(
+                                fromId,
+                                toId,
+                                amountText.toDouble(),
+                                note,
+                                onDismiss,
+                                { err -> errorText = err }
+                            )
+                        }
                     }
                 },
                 testTag = "submit_settlement_button"
             )
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(onClick = onDismiss, enabled = !isSubmitting) {
                 Text("Cancel", color = SecondaryText)
             }
         }

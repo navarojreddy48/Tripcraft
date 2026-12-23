@@ -2,6 +2,7 @@ package com.example.viewmodel
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.firebase.FirestoreWriteHelper
 import com.example.data.firebase.OperationType
 import com.example.data.firebase.TravelDataRepository
 import com.example.data.firebase.handleFirestoreError
@@ -112,6 +113,16 @@ class DashboardViewModel(
         viewModelScope.launch {
             repository.syncStatus.collect { sync ->
                 _uiState.update { it.copy(syncStatus = sync) }
+            }
+        }
+        viewModelScope.launch {
+            FirestoreWriteHelper.syncRejectionEvents.collect { msg ->
+                _uiState.update { it.copy(errorMessage = msg) }
+            }
+        }
+        viewModelScope.launch {
+            FirestoreWriteHelper.queuedOfflineEvents.collect { msg ->
+                _uiState.update { it.copy(actionFeedback = msg) }
             }
         }
     }
@@ -257,14 +268,19 @@ class DashboardViewModel(
         description: String,
         destinationLatitude: Double? = null,
         destinationLongitude: Double? = null,
+        onError: (String) -> Unit = {},
         onCreated: (TravelGroup) -> Unit = {}
     ) {
         if (name.isBlank() || destination.isBlank() || startDate.isBlank() || endDate.isBlank()) {
-            _uiState.update { it.copy(errorMessage = "Please fill in group name, destination, and travel dates.") }
+            val msg = "Please fill in group name, destination, and travel dates."
+            _uiState.update { it.copy(errorMessage = msg) }
+            onError(msg)
             return
         }
         if (Formatters.isEndDateBeforeStartDate(startDate, endDate)) {
-            _uiState.update { it.copy(errorMessage = "End date cannot be earlier than start date.") }
+            val msg = "End date cannot be earlier than start date."
+            _uiState.update { it.copy(errorMessage = msg) }
+            onError(msg)
             return
         }
         viewModelScope.launch {
@@ -285,24 +301,35 @@ class DashboardViewModel(
                 _uiState.update {
                     it.copy(
                         isSubmittingAction = false,
-                        actionFeedback = "Travel group \"${created.name}\" created."
+                        actionFeedback = FirestoreWriteHelper.successMessage(
+                            "Travel group \"${created.name}\" created.",
+                            it.isOnline
+                        )
                     )
                 }
                 onCreated(created)
             }.onFailure { err ->
+                val msg = err.message ?: "Failed to create travel group."
                 _uiState.update {
                     it.copy(
                         isSubmittingAction = false,
-                        errorMessage = err.message ?: "Failed to create travel group."
+                        errorMessage = msg
                     )
                 }
+                onError(msg)
             }
         }
     }
 
-    fun joinGroup(inviteCode: String, onJoined: (TravelGroup) -> Unit = {}) {
+    fun joinGroup(
+        inviteCode: String,
+        onError: (String) -> Unit = {},
+        onJoined: (TravelGroup) -> Unit = {}
+    ) {
         if (inviteCode.trim().length < 4) {
-            _uiState.update { it.copy(errorMessage = "Enter a valid group invitation code.") }
+            val msg = "Enter a valid group invitation code."
+            _uiState.update { it.copy(errorMessage = msg) }
+            onError(msg)
             return
         }
         viewModelScope.launch {
@@ -312,17 +339,22 @@ class DashboardViewModel(
                 _uiState.update {
                     it.copy(
                         isSubmittingAction = false,
-                        actionFeedback = "Joined \"${joined.name}\"!"
+                        actionFeedback = FirestoreWriteHelper.successMessage(
+                            "Joined \"${joined.name}\"!",
+                            it.isOnline
+                        )
                     )
                 }
                 onJoined(joined)
             }.onFailure { err ->
+                val msg = err.message ?: "Could not join group."
                 _uiState.update {
                     it.copy(
                         isSubmittingAction = false,
-                        errorMessage = err.message ?: "Could not join group."
+                        errorMessage = msg
                     )
                 }
+                onError(msg)
             }
         }
     }

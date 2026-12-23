@@ -24,8 +24,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -52,18 +54,21 @@ import com.example.utils.Formatters
 @Composable
 fun EditTransportDialog(
     existing: ExtractedTransport?,
+    availableDays: List<Int> = listOf(1),
     onDismiss: () -> Unit,
     onSave: (ExtractedTransport) -> Unit
 ) {
     val presetModes = listOf("Train", "Flight", "Car / Cab", "Bus", "Ferry")
-    var mode by remember { mutableStateOf(existing?.mode?.ifBlank { "Train" } ?: "Train") }
-    var from by remember { mutableStateOf(existing?.from.orEmpty()) }
-    var to by remember { mutableStateOf(existing?.to.orEmpty()) }
-    var departureTime by remember { mutableStateOf(existing?.departureTime.orEmpty()) }
-    var arrivalTime by remember { mutableStateOf(existing?.arrivalTime.orEmpty()) }
-    var distanceText by remember { mutableStateOf(existing?.distanceText.orEmpty()) }
-    var notes by remember { mutableStateOf(existing?.notes.orEmpty()) }
-    var errorText by remember { mutableStateOf<String?>(null) }
+    var dayNumber by rememberSaveable { mutableIntStateOf(existing?.dayNumber ?: 0) }
+    var dateText by rememberSaveable { mutableStateOf(existing?.date.orEmpty()) }
+    var mode by rememberSaveable { mutableStateOf(existing?.mode?.ifBlank { "Train" } ?: "Train") }
+    var from by rememberSaveable { mutableStateOf(existing?.from.orEmpty()) }
+    var to by rememberSaveable { mutableStateOf(existing?.to.orEmpty()) }
+    var departureTime by rememberSaveable { mutableStateOf(existing?.departureTime.orEmpty()) }
+    var arrivalTime by rememberSaveable { mutableStateOf(existing?.arrivalTime.orEmpty()) }
+    var distanceText by rememberSaveable { mutableStateOf(existing?.distanceText.orEmpty()) }
+    var notes by rememberSaveable { mutableStateOf(existing?.notes.orEmpty()) }
+    var errorText by rememberSaveable { mutableStateOf<String?>(null) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -80,6 +85,31 @@ fun EditTransportDialog(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 if (errorText != null) ErrorBanner(message = errorText!!)
+                Text(
+                    text = "Assigned Day",
+                    style = MaterialTheme.typography.labelMedium.copy(color = SecondaryText, fontWeight = FontWeight.SemiBold)
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    availableDays.forEach { d ->
+                        FilterChip(
+                            selected = dayNumber == d,
+                            onClick = { dayNumber = d; errorText = null },
+                            label = { Text("Day $d") },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = PrimaryIndigoSoft,
+                                selectedLabelColor = PrimaryIndigo
+                            )
+                        )
+                    }
+                }
+                TravelDatePickerField(
+                    label = "Travel Date (optional)",
+                    value = dateText,
+                    onDateSelected = { dateText = it },
+                    placeholder = "Pick date",
+                    allowClear = true,
+                    onClear = { dateText = "" }
+                )
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     presetModes.forEach { preset ->
                         FilterChip(
@@ -163,6 +193,8 @@ fun EditTransportDialog(
                                 mode = mode.trim(),
                                 from = from.trim(),
                                 to = to.trim(),
+                                dayNumber = dayNumber.takeIf { it > 0 },
+                                date = dateText.trim().ifBlank { null },
                                 departureTime = departureTime.trim().ifBlank { null },
                                 arrivalTime = arrivalTime.trim().ifBlank { null },
                                 distanceText = distanceText.trim().ifBlank { null },
@@ -188,12 +220,12 @@ fun EditAccommodationDialog(
     onDismiss: () -> Unit,
     onSave: (ExtractedAccommodation) -> Unit
 ) {
-    var name by remember { mutableStateOf(existing?.name.orEmpty()) }
-    var location by remember { mutableStateOf(existing?.location.orEmpty()) }
-    var checkIn by remember { mutableStateOf(existing?.checkIn.orEmpty()) }
-    var checkOut by remember { mutableStateOf(existing?.checkOut.orEmpty()) }
-    var notes by remember { mutableStateOf(existing?.notes.orEmpty()) }
-    var errorText by remember { mutableStateOf<String?>(null) }
+    var name by rememberSaveable { mutableStateOf(existing?.name.orEmpty()) }
+    var location by rememberSaveable { mutableStateOf(existing?.location.orEmpty()) }
+    var checkIn by rememberSaveable { mutableStateOf(existing?.checkIn.orEmpty()) }
+    var checkOut by rememberSaveable { mutableStateOf(existing?.checkOut.orEmpty()) }
+    var notes by rememberSaveable { mutableStateOf(existing?.notes.orEmpty()) }
+    var errorText by rememberSaveable { mutableStateOf<String?>(null) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -294,14 +326,15 @@ fun EditEstimatedExpenseDialog(
     onDismiss: () -> Unit,
     onSave: (ExtractedExpenseEstimate) -> Unit
 ) {
-    var category by remember {
-        mutableStateOf(ExpenseCategory.fromApi(existing?.category))
+    var categoryApi by rememberSaveable {
+        mutableStateOf(ExpenseCategory.fromApi(existing?.category).apiValue)
     }
-    var amountText by remember {
+    val category = ExpenseCategory.fromApi(categoryApi)
+    var amountText by rememberSaveable {
         mutableStateOf(existing?.amount?.let { if (it > 0) it.toString() else "" }.orEmpty())
     }
-    var note by remember { mutableStateOf(existing?.note.orEmpty()) }
-    var errorText by remember { mutableStateOf<String?>(null) }
+    var note by rememberSaveable { mutableStateOf(existing?.note.orEmpty()) }
+    var errorText by rememberSaveable { mutableStateOf<String?>(null) }
 
     val parsedPreview = amountText.trim().replace(",", "").toDoubleOrNull()?.takeIf { it > 0.0 }
 
@@ -328,7 +361,7 @@ fun EditEstimatedExpenseDialog(
                     ExpenseCategory.entries.forEach { cat ->
                         FilterChip(
                             selected = category == cat,
-                            onClick = { category = cat },
+                            onClick = { categoryApi = cat.apiValue },
                             label = { Text(cat.label) },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = PrimaryIndigoSoft,
@@ -398,8 +431,8 @@ fun EditTravelNoteDialog(
     onDismiss: () -> Unit,
     onSave: (String) -> Unit
 ) {
-    var noteText by remember { mutableStateOf(existingNote.orEmpty()) }
-    var errorText by remember { mutableStateOf<String?>(null) }
+    var noteText by rememberSaveable { mutableStateOf(existingNote.orEmpty()) }
+    var errorText by rememberSaveable { mutableStateOf<String?>(null) }
 
     AlertDialog(
         onDismissRequest = onDismiss,

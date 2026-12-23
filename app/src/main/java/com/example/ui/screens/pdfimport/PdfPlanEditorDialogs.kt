@@ -26,6 +26,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -59,14 +60,14 @@ fun EditTripMetadataDialog(
     onDismiss: () -> Unit,
     onSave: (String, String, String, String, String) -> Unit
 ) {
-    var tripName by remember { mutableStateOf(plan.tripName.orEmpty()) }
-    var destination by remember { mutableStateOf(plan.destination.orEmpty()) }
-    var startDate by remember { mutableStateOf(plan.startDate.orEmpty()) }
-    var endDate by remember { mutableStateOf(plan.endDate.orEmpty()) }
-    var budgetText by remember {
+    var tripName by rememberSaveable { mutableStateOf(plan.tripName.orEmpty()) }
+    var destination by rememberSaveable { mutableStateOf(plan.destination.orEmpty()) }
+    var startDate by rememberSaveable { mutableStateOf(plan.startDate.orEmpty()) }
+    var endDate by rememberSaveable { mutableStateOf(plan.endDate.orEmpty()) }
+    var budgetText by rememberSaveable {
         mutableStateOf(plan.estimatedBudget?.let { if (it > 0) it.toLong().toString() else "" }.orEmpty())
     }
-    var errorText by remember { mutableStateOf<String?>(null) }
+    var errorText by rememberSaveable { mutableStateOf<String?>(null) }
 
     val parsedBudgetPreview = budgetText.trim().replace(",", "").toDoubleOrNull()?.takeIf { it > 0.0 }
 
@@ -180,8 +181,8 @@ fun EditDayDateDialog(
     onDismiss: () -> Unit,
     onSave: (String) -> Unit
 ) {
-    var dateText by remember { mutableStateOf(currentDate.orEmpty()) }
-    var errorText by remember { mutableStateOf<String?>(null) }
+    var dateText by rememberSaveable { mutableStateOf(currentDate.orEmpty()) }
+    var errorText by rememberSaveable { mutableStateOf<String?>(null) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -244,18 +245,18 @@ fun EditExtractedActivityDialog(
     onDismiss: () -> Unit,
     onSave: (Int, ExtractedActivity) -> Unit
 ) {
-    var selectedTargetDay by remember { mutableIntStateOf(dayNumber) }
-    var name by remember { mutableStateOf(existing?.name.orEmpty()) }
-    var location by remember { mutableStateOf(existing?.location.orEmpty()) }
-    var startTime by remember { mutableStateOf(existing?.startTime.orEmpty()) }
-    var durationText by remember { mutableStateOf(existing?.durationMinutes?.toString().orEmpty()) }
-    var category by remember { mutableStateOf(existing?.category ?: "sightseeing") }
-    var description by remember { mutableStateOf(existing?.description.orEmpty()) }
-    var latText by remember { mutableStateOf(existing?.latitude?.toString().orEmpty()) }
-    var lonText by remember { mutableStateOf(existing?.longitude?.toString().orEmpty()) }
-    var lookupInfo by remember { mutableStateOf<String?>(null) }
-    var showPlacePicker by remember { mutableStateOf(false) }
-    var errorText by remember { mutableStateOf<String?>(null) }
+    var selectedTargetDay by rememberSaveable { mutableIntStateOf(dayNumber) }
+    var name by rememberSaveable { mutableStateOf(existing?.name.orEmpty()) }
+    var location by rememberSaveable { mutableStateOf(existing?.location.orEmpty()) }
+    var startTime by rememberSaveable { mutableStateOf(existing?.startTime.orEmpty()) }
+    var durationText by rememberSaveable { mutableStateOf(existing?.durationMinutes?.toString().orEmpty()) }
+    var category by rememberSaveable { mutableStateOf(existing?.category ?: "sightseeing") }
+    var description by rememberSaveable { mutableStateOf(existing?.description.orEmpty()) }
+    var latText by rememberSaveable { mutableStateOf(existing?.latitude?.toString().orEmpty()) }
+    var lonText by rememberSaveable { mutableStateOf(existing?.longitude?.toString().orEmpty()) }
+    var lookupInfo by rememberSaveable { mutableStateOf<String?>(null) }
+    var showPlacePicker by rememberSaveable { mutableStateOf(false) }
+    var errorText by rememberSaveable { mutableStateOf<String?>(null) }
 
     val quickCategories = listOf("sightseeing", "culture", "adventure", "nature", "shopping", "leisure")
 
@@ -459,18 +460,19 @@ fun EditExtractedMealDialog(
         ItineraryItemType.LUNCH,
         ItineraryItemType.DINNER
     )
-    var selectedTargetDay by remember { mutableIntStateOf(dayNumber) }
-    var selectedType by remember {
-        mutableStateOf(existing?.parsedItineraryType ?: ItineraryItemType.LUNCH)
+    var selectedTargetDay by rememberSaveable { mutableIntStateOf(dayNumber) }
+    var selectedTypeApi by rememberSaveable {
+        mutableStateOf((existing?.parsedItineraryType ?: ItineraryItemType.LUNCH).apiValue)
     }
-    var location by remember { mutableStateOf(existing?.location.orEmpty()) }
-    var time by remember { mutableStateOf(existing?.time.orEmpty()) }
-    var notes by remember { mutableStateOf(existing?.notes.orEmpty()) }
-    var latText by remember { mutableStateOf(existing?.latitude?.toString().orEmpty()) }
-    var lonText by remember { mutableStateOf(existing?.longitude?.toString().orEmpty()) }
-    var lookupInfo by remember { mutableStateOf<String?>(null) }
-    var showPlacePicker by remember { mutableStateOf(false) }
-    var errorText by remember { mutableStateOf<String?>(null) }
+    val selectedType = ItineraryItemType.fromApi(selectedTypeApi)
+    var location by rememberSaveable { mutableStateOf(existing?.location.orEmpty()) }
+    var time by rememberSaveable { mutableStateOf(existing?.time.orEmpty()) }
+    var notes by rememberSaveable { mutableStateOf(existing?.notes.orEmpty()) }
+    var latText by rememberSaveable { mutableStateOf(existing?.latitude?.toString().orEmpty()) }
+    var lonText by rememberSaveable { mutableStateOf(existing?.longitude?.toString().orEmpty()) }
+    var lookupInfo by rememberSaveable { mutableStateOf<String?>(null) }
+    var showPlacePicker by rememberSaveable { mutableStateOf(false) }
+    var errorText by rememberSaveable { mutableStateOf<String?>(null) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -512,7 +514,7 @@ fun EditExtractedMealDialog(
                     mealTypes.forEach { t ->
                         FilterChip(
                             selected = selectedType == t,
-                            onClick = { selectedType = t },
+                            onClick = { selectedTypeApi = t.apiValue },
                             label = { Text(t.label) },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = PrimaryIndigoSoft,

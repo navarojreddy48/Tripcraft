@@ -763,6 +763,18 @@ class TravelPlannerUnitTests {
         assertFalse(newVm.uiState.value.weatherState.needsDestinationSelection)
     }
 
+    @Test
+    fun firestoreWriteHelper_formatsOfflineAndOnlineSuccessMessages() {
+        assertEquals(
+            "Saved - will sync when online",
+            com.example.data.firebase.FirestoreWriteHelper.successMessage("Expense added.", isOnline = false)
+        )
+        assertEquals(
+            "Expense added.",
+            com.example.data.firebase.FirestoreWriteHelper.successMessage("Expense added.", isOnline = true)
+        )
+    }
+
     private class FakeTravelRepository(
         private val group: TravelGroup,
         private val expenses: List<Expense> = emptyList(),
@@ -820,7 +832,13 @@ class TravelPlannerUnitTests {
         override suspend fun addExpenseComment(groupId: String, expenseId: String, text: String): Result<ExpenseComment> = Result.success(ExpenseComment())
         override suspend fun updateExpenseComment(groupId: String, expenseId: String, commentId: String, text: String): Result<Unit> = Result.success(Unit)
         override suspend fun deleteExpenseComment(groupId: String, expenseId: String, commentId: String): Result<Unit> = Result.success(Unit)
-        override suspend fun saveTripBudget(groupId: String, totalBudget: Double, memberLimits: Map<String, Double>): Result<Unit> = Result.success(Unit)
+        override suspend fun getGroupBudgetSnapshot(groupId: String): Result<TripBudget?> = Result.success(null)
+        override suspend fun saveTripBudget(
+            groupId: String,
+            totalBudget: Double,
+            memberLimits: Map<String, Double>,
+            preserveMemberLimits: Boolean
+        ): Result<Unit> = Result.success(Unit)
         override suspend fun createSettlement(groupId: String, request: CreateSettlementRequest): Result<Settlement> = Result.success(Settlement())
         override suspend fun confirmSettlement(groupId: String, settlementId: String): Result<Unit> {
             onConfirmSettlementCalled()

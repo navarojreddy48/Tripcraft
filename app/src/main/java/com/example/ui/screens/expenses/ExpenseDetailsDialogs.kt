@@ -41,9 +41,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.launch
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -85,19 +89,25 @@ fun ReceiptPreviewDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
-    var pickerError by remember { mutableStateOf<String?>(null) }
-    var confirmRemove by remember { mutableStateOf(false) }
+    val coroutineScope = rememberCoroutineScope()
+    var pickerError by rememberSaveable { mutableStateOf<String?>(null) }
+    var isProcessingReceipt by remember { mutableStateOf(false) }
+    var confirmRemove by rememberSaveable { mutableStateOf(false) }
 
     val handleUri: (Uri?) -> Unit = { uri ->
         if (uri != null) {
-            ReceiptFileHelper.readReceiptFromUri(context, uri)
-                .onSuccess { draft ->
+            isProcessingReceipt = true
+            pickerError = null
+            coroutineScope.launch {
+                val result = ReceiptFileHelper.readReceiptFromUriAsync(context, uri)
+                isProcessingReceipt = false
+                result.onSuccess { draft ->
                     pickerError = null
                     onReplaceReceipt(draft)
-                }
-                .onFailure { err ->
+                }.onFailure { err ->
                     pickerError = err.message ?: "Could not load receipt file."
                 }
+            }
         }
     }
 
@@ -137,7 +147,34 @@ fun ReceiptPreviewDialog(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 if (pickerError != null) {
-                    ErrorBanner(message = pickerError!!)
+                    ErrorBanner(message = pickerError!!, onDismiss = { pickerError = null })
+                }
+
+                if (isProcessingReceipt) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = PrimaryIndigoSoft,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = PrimaryIndigo
+                            )
+                            Text(
+                                text = "Reading and compressing receipt...",
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    color = PrimaryIndigo,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            )
+                        }
+                    }
                 }
 
                 if (isLoading) {
@@ -233,7 +270,7 @@ fun ReceiptPreviewDialog(
                         SecondaryButton(
                             text = "Photo",
                             icon = Icons.Outlined.Image,
-                            enabled = !isBusy,
+                            enabled = !isBusy && !isProcessingReceipt,
                             onClick = {
                                 photoPicker.launch(
                                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
@@ -245,7 +282,7 @@ fun ReceiptPreviewDialog(
                         SecondaryButton(
                             text = "PDF / File",
                             icon = Icons.Outlined.AttachFile,
-                            enabled = !isBusy,
+                            enabled = !isBusy && !isProcessingReceipt,
                             onClick = {
                                 docPicker.launch(arrayOf("image/jpeg", "image/png", "application/pdf"))
                             },
@@ -258,7 +295,7 @@ fun ReceiptPreviewDialog(
                             text = "Remove Receipt",
                             icon = Icons.Outlined.DeleteOutline,
                             tint = DangerRed,
-                            enabled = !isBusy,
+                            enabled = !isBusy && !isProcessingReceipt,
                             onClick = { confirmRemove = true },
                             modifier = Modifier.fillMaxWidth(),
                             testTag = "remove_receipt_btn"
@@ -270,6 +307,7 @@ fun ReceiptPreviewDialog(
         confirmButton = {
             PrimaryButton(
                 text = "Close",
+                enabled = !isProcessingReceipt,
                 onClick = onDismiss,
                 testTag = "close_receipt_preview_btn"
             )
@@ -312,18 +350,23 @@ fun ExpenseCommentsDialog(
     currentUserId: String,
     currentUserRole: GroupRole,
     isBusy: Boolean,
-    onAddComment: (String) -> Unit,
+    onAddComment: (String, () -> Unit, (String) -> Unit) -> Unit,
     onEditComment: (String, String) -> Unit,
     onDeleteComment: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var draftText by remember { mutableStateOf("") }
-    var editingCommentId by remember { mutableStateOf<String?>(null) }
-    var editingText by remember { mutableStateOf("") }
-    var deletingComment by remember { mutableStateOf<ExpenseComment?>(null) }
+    var draftText by rememberSaveable(expense.id) { mutableStateOf("") }
+    var editingCommentId by rememberSaveable(expense.id) { mutableStateOf<String?>(null) }
+    var editingText by rememberSaveable(expense.id) { mutableStateOf("") }
+    var deletingCommentId by rememberSaveable(expense.id) { mutableStateOf<String?>(null) }
+    var commentError by rememberSaveable(expense.id) { mutableStateOf<String?>(null) }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isBusy) onDismiss() },
+        properties = DialogProperties(
+            dismissOnBackPress = !isBusy,
+            dismissOnClickOutside = !isBusy
+        ),
         containerColor = CardBackground,
         title = {
             Column {
@@ -345,6 +388,9 @@ fun ExpenseCommentsDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                if (commentError != null) {
+                    ErrorBanner(message = commentError!!, onDismiss = { commentError = null })
+                }
                 Text(
                     text = "Clarify bill items or split questions here. Comments never alter financial balances.",
                     style = MaterialTheme.typography.labelSmall.copy(color = SecondaryText)
@@ -409,7 +455,7 @@ fun ExpenseCommentsDialog(
                                         }
                                         if (canDelete) {
                                             IconButton(
-                                                onClick = { deletingComment = comment },
+                                                onClick = { deletingCommentId = comment.id },
                                                 modifier = Modifier.size(32.dp)
                                             ) {
                                                 Icon(
@@ -468,7 +514,7 @@ fun ExpenseCommentsDialog(
                 ) {
                     TravelTextField(
                         value = draftText,
-                        onValueChange = { draftText = it },
+                        onValueChange = { draftText = it; commentError = null },
                         label = "Add a comment",
                         placeholder = "Ask about the bill or split...",
                         modifier = Modifier.weight(1f),
@@ -477,8 +523,12 @@ fun ExpenseCommentsDialog(
                     IconButton(
                         onClick = {
                             if (draftText.isNotBlank() && !isBusy) {
-                                onAddComment(draftText)
-                                draftText = ""
+                                commentError = null
+                                onAddComment(
+                                    draftText,
+                                    { draftText = "" },
+                                    { err -> commentError = err }
+                                )
                             }
                         },
                         enabled = draftText.isNotBlank() && !isBusy,
@@ -494,15 +544,18 @@ fun ExpenseCommentsDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(onClick = onDismiss, enabled = !isBusy) {
                 Text("Done", color = PrimaryIndigo)
             }
         }
     )
 
+    val deletingComment = remember(deletingCommentId, comments) {
+        deletingCommentId?.let { id -> comments.firstOrNull { it.id == id } }
+    }
     deletingComment?.let { target ->
         AlertDialog(
-            onDismissRequest = { deletingComment = null },
+            onDismissRequest = { deletingCommentId = null },
             containerColor = CardBackground,
             title = { Text("Delete Comment?", color = MainText) },
             text = { Text("Remove this comment from \"${expense.description}\"?", color = SecondaryText) },
@@ -511,12 +564,12 @@ fun ExpenseCommentsDialog(
                     text = "Delete",
                     onClick = {
                         onDeleteComment(target.id)
-                        deletingComment = null
+                        deletingCommentId = null
                     }
                 )
             },
             dismissButton = {
-                TextButton(onClick = { deletingComment = null }) {
+                TextButton(onClick = { deletingCommentId = null }) {
                     Text("Cancel", color = SecondaryText)
                 }
             }

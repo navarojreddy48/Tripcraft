@@ -38,9 +38,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,6 +50,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import com.example.data.models.GroupRole
 import com.example.data.models.Poll
 import com.example.data.models.PollResultsVisibility
@@ -76,11 +78,11 @@ fun VotingSection(
     currentUserId: String,
     currentUserRole: GroupRole,
     isBusy: Boolean,
-    onCreatePoll: (String, List<String>, Boolean, Long, PollResultsVisibility) -> Unit,
+    onCreatePoll: (String, List<String>, Boolean, Long, PollResultsVisibility, () -> Unit, (String) -> Unit) -> Unit,
     onCastVote: (Poll, String) -> Unit,
     onClosePoll: (String) -> Unit
 ) {
-    var showCreateDialog by remember { mutableStateOf(false) }
+    var showCreateDialog by rememberSaveable { mutableStateOf(false) }
 
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
         Row(
@@ -138,9 +140,8 @@ fun VotingSection(
         CreatePollDialog(
             isSubmitting = isBusy,
             onDismiss = { showCreateDialog = false },
-            onCreate = { question, options, allowMultiple, closesAtMillis, visibility ->
-                onCreatePoll(question, options, allowMultiple, closesAtMillis, visibility)
-                showCreateDialog = false
+            onCreate = { question, options, allowMultiple, closesAtMillis, visibility, onSuccess, onError ->
+                onCreatePoll(question, options, allowMultiple, closesAtMillis, visibility, onSuccess, onError)
             }
         )
     }
@@ -344,18 +345,28 @@ private fun PollCard(
 private fun CreatePollDialog(
     isSubmitting: Boolean,
     onDismiss: () -> Unit,
-    onCreate: (String, List<String>, Boolean, Long, PollResultsVisibility) -> Unit
+    onCreate: (String, List<String>, Boolean, Long, PollResultsVisibility, () -> Unit, (String) -> Unit) -> Unit
 ) {
-    var question by remember { mutableStateOf("") }
-    val options = remember { mutableStateListOf("", "") }
-    var allowMultiple by remember { mutableStateOf(false) }
+    var question by rememberSaveable { mutableStateOf("") }
+    var options by rememberSaveable(
+        stateSaver = listSaver(
+            save = { it },
+            restore = { restored -> restored.ifEmpty { listOf("", "") } }
+        )
+    ) { mutableStateOf(listOf("", "")) }
+    var allowMultiple by rememberSaveable { mutableStateOf(false) }
     val deadlineHoursChoices = listOf(0 to "No deadline", 6 to "6 hours", 24 to "24 hours", 72 to "3 days", 168 to "7 days")
-    var selectedDeadlineHours by remember { mutableIntStateOf(24) }
-    var selectedVisibility by remember { mutableStateOf(PollResultsVisibility.ALWAYS) }
-    var errorText by remember { mutableStateOf<String?>(null) }
+    var selectedDeadlineHours by rememberSaveable { mutableIntStateOf(24) }
+    var selectedVisibilityName by rememberSaveable { mutableStateOf(PollResultsVisibility.ALWAYS.name) }
+    val selectedVisibility = PollResultsVisibility.entries.firstOrNull { it.name == selectedVisibilityName } ?: PollResultsVisibility.ALWAYS
+    var errorText by rememberSaveable { mutableStateOf<String?>(null) }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isSubmitting) onDismiss() },
+        properties = DialogProperties(
+            dismissOnBackPress = !isSubmitting,
+            dismissOnClickOutside = !isSubmitting
+        ),
         containerColor = CardBackground,
         title = {
             Text(
@@ -368,10 +379,10 @@ private fun CreatePollDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                if (errorText != null) ErrorBanner(message = errorText!!)
+                if (errorText != null) ErrorBanner(message = errorText!!, onDismiss = { errorText = null })
                 TravelTextField(
                     value = question,
-                    onValueChange = { question = it },
+                    onValueChange = { question = it; errorText = null },
                     label = "Question",
                     placeholder = "Where should we eat dinner tonight?",
                     testTag = "poll_question_input"
@@ -379,14 +390,17 @@ private fun CreatePollDialog(
                 options.forEachIndexed { idx, value ->
                     TravelTextField(
                         value = value,
-                        onValueChange = { options[idx] = it },
+                        onValueChange = { newVal ->
+                            options = options.toMutableList().also { it[idx] = newVal }
+                            errorText = null
+                        },
                         label = "Option ${idx + 1}",
                         placeholder = "Choice ${idx + 1}",
                         testTag = "poll_option_input_$idx"
                     )
                 }
                 if (options.size < 6) {
-                    TextButton(onClick = { options.add("") }) {
+                    TextButton(onClick = { options = options + "" }) {
                         Text("+ Add Option", color = PrimaryIndigo)
                     }
                 }
@@ -411,7 +425,7 @@ private fun CreatePollDialog(
                     PollResultsVisibility.entries.forEach { visibility ->
                         FilterChip(
                             selected = selectedVisibility == visibility,
-                            onClick = { selectedVisibility = visibility },
+                            onClick = { selectedVisibilityName = visibility.name },
                             label = { Text(visibility.label) },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = PrimaryIndigoSoft,
@@ -445,16 +459,26 @@ private fun CreatePollDialog(
             PrimaryButton(
                 text = "Create Poll",
                 isLoading = isSubmitting,
+                enabled = !isSubmitting,
                 onClick = {
                     val cleaned = options.map { it.trim() }.filter { it.isNotEmpty() }
                     when {
                         question.isBlank() -> errorText = "Enter a poll question."
                         cleaned.size < 2 -> errorText = "Provide at least 2 voting options."
                         else -> {
+                            errorText = null
                             val closesAt = if (selectedDeadlineHours > 0) {
                                 System.currentTimeMillis() + selectedDeadlineHours * 3600_000L
                             } else 0L
-                            onCreate(question, cleaned, allowMultiple, closesAt, selectedVisibility)
+                            onCreate(
+                                question,
+                                cleaned,
+                                allowMultiple,
+                                closesAt,
+                                selectedVisibility,
+                                onDismiss,
+                                { err -> errorText = err }
+                            )
                         }
                     }
                 },
@@ -462,7 +486,7 @@ private fun CreatePollDialog(
             )
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(onClick = onDismiss, enabled = !isSubmitting) {
                 Text("Cancel", color = SecondaryText)
             }
         }

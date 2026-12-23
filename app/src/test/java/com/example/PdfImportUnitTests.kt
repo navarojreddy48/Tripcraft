@@ -419,4 +419,116 @@ class PdfImportUnitTests {
         assertEquals(3250.0, fixedPlan.totalEstimatedExpensesSum, 0.01)
         assertEquals(3250.0, fixedPlan.effectiveBudgetEstimate ?: 0.0, 0.01)
     }
+
+    @Test
+    fun mergeExtractedPlans_combinesBatchesAndPreservesSkippedWarnings() {
+        val batch1 = com.example.data.models.ExtractedTravelPlan(
+            isRelevantTravelPlan = true,
+            tripName = "Kerala Grand Tour",
+            destination = "Kochi & Munnar",
+            startDate = "2026-12-20",
+            endDate = "2026-12-24",
+            days = listOf(
+                com.example.data.models.ExtractedDay(
+                    dayNumber = 1,
+                    date = "2026-12-20",
+                    activities = listOf(
+                        com.example.data.models.ExtractedActivity(id = "a1", name = "Fort Kochi", location = "Kochi")
+                    )
+                )
+            ),
+            transportation = listOf(
+                com.example.data.models.ExtractedTransport(
+                    id = "t1",
+                    mode = "Flight",
+                    from = "Mumbai",
+                    to = "Kochi",
+                    dayNumber = 1
+                )
+            ),
+            notes = listOf("Carry light cotton clothes")
+        )
+        val batch2 = com.example.data.models.ExtractedTravelPlan(
+            isRelevantTravelPlan = true,
+            days = listOf(
+                com.example.data.models.ExtractedDay(
+                    dayNumber = 1,
+                    date = "2026-12-20",
+                    activities = listOf(
+                        com.example.data.models.ExtractedActivity(id = "a1b", name = "Chinese Fishing Nets", location = "Kochi")
+                    )
+                ),
+                com.example.data.models.ExtractedDay(
+                    dayNumber = 2,
+                    date = "2026-12-21",
+                    activities = listOf(
+                        com.example.data.models.ExtractedActivity(id = "a2", name = "Tea Gardens", location = "Munnar")
+                    )
+                )
+            ),
+            transportation = listOf(
+                com.example.data.models.ExtractedTransport(
+                    id = "t2",
+                    mode = "Cab",
+                    from = "Kochi",
+                    to = "Munnar",
+                    dayNumber = 2
+                )
+            ),
+            notes = listOf("Carry light cotton clothes", "Pack a light jacket for Munnar")
+        )
+
+        val merged = PdfPlanParserValidator.mergeExtractedPlans(
+            plans = listOf(batch1, batch2),
+            sourceFileName = "kerala_large.pdf",
+            sourcePageCount = 18,
+            skippedWarnings = listOf("Pages 13-18 were skipped because extraction failed for that batch.")
+        )
+
+        assertTrue(merged.isRelevantTravelPlan)
+        assertEquals("Kerala Grand Tour", merged.tripName)
+        assertEquals(2, merged.days.size)
+        assertEquals(2, merged.days[0].activities.size)
+        assertEquals(1, merged.days[1].activities.size)
+        assertEquals(2, merged.transportation.size)
+        assertEquals(2, merged.notes.size)
+        assertTrue(merged.missingFields.any { it.contains("Pages 13-18 were skipped") })
+    }
+
+    @Test
+    fun transportDayParsingAndResolution_usesDayNumberOrDateAndFlagsUnknown() {
+        val json = """
+            {
+              "is_relevant_travel_plan": true,
+              "trip_name": "Rajasthan Loop",
+              "destination": "Jaipur - Udaipur",
+              "start_date": "2027-02-01",
+              "end_date": "2027-02-03",
+              "days": [
+                {"day_number": 1, "date": "2027-02-01", "activities": [{"name": "Amber Fort", "location": "Jaipur"}], "meals": []},
+                {"day_number": 2, "date": "2027-02-02", "activities": [{"name": "City Palace", "location": "Udaipur"}], "meals": []},
+                {"day_number": 3, "date": "2027-02-03", "activities": [{"name": "Lake Pichola", "location": "Udaipur"}], "meals": []}
+              ],
+              "transportation": [
+                {"mode": "Flight", "from": "Delhi", "to": "Jaipur", "day_number": 1},
+                {"mode": "Train", "from": "Jaipur", "to": "Udaipur", "date": "2027-02-02"},
+                {"mode": "Cab", "from": "Udaipur", "to": "Airport"}
+              ]
+            }
+        """.trimIndent()
+
+        val plan = PdfPlanParserValidator.parseAndValidate(json, "rajasthan.pdf", 3)
+        assertEquals(1, PdfPlanParserValidator.resolveTransportDay(plan.transportation[0], plan))
+        assertEquals(2, PdfPlanParserValidator.resolveTransportDay(plan.transportation[1], plan))
+        assertNull(PdfPlanParserValidator.resolveTransportDay(plan.transportation[2], plan))
+
+        val unresolved = PdfPlanParserValidator.unresolvedTransports(plan)
+        assertEquals(1, unresolved.size)
+        assertEquals("Cab", unresolved.first().mode)
+        assertTrue(plan.missingFields.any { it.contains("transport", ignoreCase = true) })
+
+        val requests = PdfPlanParserValidator.toItineraryRequests(plan, includeTransportationAsStops = true)
+        assertEquals(1, requests.first { it.title.contains("Flight") }.dayNumber)
+        assertEquals(2, requests.first { it.title.contains("Train") }.dayNumber)
+    }
 }

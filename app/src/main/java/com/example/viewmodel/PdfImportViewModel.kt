@@ -29,6 +29,7 @@ import com.example.utils.PdfPlanParserValidator
 import com.example.utils.TravelFinanceCalculator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -73,6 +74,8 @@ data class PdfImportUiState(
     val showConfirmDialog: Boolean = false,
     val isCheckingExistingItinerary: Boolean = false,
     val existingGroupItinerary: List<ItineraryItem> = emptyList(),
+    val existingGroupBudget: com.example.data.models.TripBudget? = null,
+    val createdGroupForRetry: TravelGroup? = null,
     val detectedDuplicates: List<DuplicateItineraryMatch> = emptyList(),
     val conflictStrategy: ImportConflictStrategy = ImportConflictStrategy.MERGE_SKIP_DUPLICATES,
     val isImporting: Boolean = false,
@@ -97,6 +100,8 @@ class PdfImportViewModel(
 
     private val _uiState = MutableStateFlow(PdfImportUiState())
     val uiState: StateFlow<PdfImportUiState> = _uiState.asStateFlow()
+
+    private var extractionJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -127,6 +132,8 @@ class PdfImportViewModel(
         val cleanedId = preselectedGroupId?.takeIf { it.isNotBlank() }
         // Reset cleanly if starting a new import session or coming back after a completed import
         if (current.step == PdfImportStep.SUCCESS || current.preselectedGroupId != cleanedId) {
+            extractionJob?.cancel()
+            extractionJob = null
             val existingGroups = current.userGroups
             val canUsePreselected = cleanedId != null &&
                 existingGroups.any { it.id == cleanedId && it.parsedUserRole.canManageItineraryAndMovement() }
@@ -141,6 +148,8 @@ class PdfImportViewModel(
     }
 
     fun resetFlow() {
+        extractionJob?.cancel()
+        extractionJob = null
         val groups = _uiState.value.userGroups
         val preselected = _uiState.value.preselectedGroupId
         val canUsePreselected = preselected != null &&
@@ -199,12 +208,14 @@ class PdfImportViewModel(
             _uiState.update { it.copy(errorMessage = "Please select a valid PDF file first.") }
             return
         }
+        extractionJob?.cancel()
         val appContext = context.applicationContext
-        viewModelScope.launch {
+        val job = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     step = PdfImportStep.EXTRACTING,
                     extractionProgressMessage = "Preparing ${pdfFile.fileName}...",
+                    createdGroupForRetry = null,
                     errorMessage = null,
                     infoMessage = null
                 )
@@ -220,13 +231,15 @@ class PdfImportViewModel(
                         plan
                     }
                     val hasBudget = (normalizedPlan.effectiveBudgetEstimate ?: 0.0) > 0.0
-                    _uiState.update {
-                        it.copy(
+                    _uiState.update { state ->
+                        // Item 1: For existing groups, transfer budget MUST be OFF by default.
+                        val defaultTransfer = hasBudget && state.targetMode == ImportTargetMode.CREATE_NEW_GROUP
+                        state.copy(
                             step = PdfImportStep.PREVIEW,
                             extractedPlan = normalizedPlan,
                             originalExtractedPlan = normalizedPlan,
                             undoStack = emptyList(),
-                            transferEstimatedBudget = hasBudget,
+                            transferEstimatedBudget = defaultTransfer,
                             errorMessage = if (!normalizedPlan.isRelevantTravelPlan) {
                                 "This PDF does not look like a travel itinerary. Review the extracted text or choose a different PDF."
                             } else null
@@ -243,6 +256,25 @@ class PdfImportViewModel(
             } catch (e: CancellationException) {
                 throw e
             }
+        }
+        extractionJob = job
+        job.invokeOnCompletion {
+            if (extractionJob === job) {
+                extractionJob = null
+            }
+        }
+    }
+
+    fun cancelExtraction() {
+        extractionJob?.cancel()
+        extractionJob = null
+        _uiState.update {
+            it.copy(
+                step = PdfImportStep.SELECT_PDF,
+                extractionProgressMessage = "Analyzing PDF travel plan...",
+                infoMessage = "Extraction canceled.",
+                errorMessage = null
+            )
         }
     }
 
@@ -625,6 +657,21 @@ class PdfImportViewModel(
         }
     }
 
+    fun assignTransportDay(transportId: String, dayNumber: Int) {
+        updatePlan { plan ->
+            val maxDay = plan.days.maxOfOrNull { it.dayNumber } ?: 1
+            val safeDay = dayNumber.coerceIn(1, maxDay.coerceAtLeast(1))
+            val matchedDate = plan.days.firstOrNull { it.dayNumber == safeDay }?.date
+            plan.copy(
+                transportation = plan.transportation.map { leg ->
+                    if (leg.id == transportId) {
+                        leg.copy(dayNumber = safeDay, date = matchedDate ?: leg.date)
+                    } else leg
+                }
+            )
+        }
+    }
+
     fun removeTransport(transportId: String) {
         updatePlan { plan ->
             plan.copy(transportation = plan.transportation.filterNot { it.id == transportId })
@@ -726,9 +773,10 @@ class PdfImportViewModel(
         }
         val effective = _uiState.value.extractedPlan?.effectiveBudgetEstimate ?: 0.0
         if (effective > 0.0) {
-            _uiState.update {
-                it.copy(
-                    transferEstimatedBudget = true,
+            _uiState.update { state ->
+                state.copy(
+                    // Do not silently turn on budget transfer for existing groups.
+                    transferEstimatedBudget = if (state.targetMode == ImportTargetMode.CREATE_NEW_GROUP) true else state.transferEstimatedBudget,
                     infoMessage = "Overall INR budget synced to ${Formatters.formatCurrency(effective)}."
                 )
             }
@@ -972,7 +1020,18 @@ class PdfImportViewModel(
     // --- Step 6 & 7: Group Selection, Conflict Check, and Confirmed Import ---
 
     fun setTargetMode(mode: ImportTargetMode) {
-        _uiState.update { it.copy(targetMode = mode, errorMessage = null) }
+        _uiState.update { state ->
+            state.copy(
+                targetMode = mode,
+                transferEstimatedBudget = if (mode == ImportTargetMode.EXISTING_GROUP && state.targetMode != ImportTargetMode.EXISTING_GROUP) {
+                    false
+                } else {
+                    state.transferEstimatedBudget
+                },
+                existingGroupBudget = if (mode == ImportTargetMode.CREATE_NEW_GROUP) null else state.existingGroupBudget,
+                errorMessage = null
+            )
+        }
     }
 
     fun selectTargetGroup(groupId: String) {
@@ -987,10 +1046,13 @@ class PdfImportViewModel(
             }
             return
         }
-        _uiState.update {
-            it.copy(
+        _uiState.update { state ->
+            val groupChanged = state.selectedGroupId != groupId || state.targetMode != ImportTargetMode.EXISTING_GROUP
+            state.copy(
                 targetMode = ImportTargetMode.EXISTING_GROUP,
                 selectedGroupId = groupId,
+                transferEstimatedBudget = if (groupChanged) false else state.transferEstimatedBudget,
+                existingGroupBudget = if (groupChanged) null else state.existingGroupBudget,
                 errorMessage = null
             )
         }
@@ -1012,6 +1074,18 @@ class PdfImportViewModel(
     fun prepareImportConfirmation() {
         val state = _uiState.value
         val plan = state.extractedPlan ?: return
+        if (state.includeTransportationAsStops) {
+            val unresolved = PdfPlanParserValidator.unresolvedTransports(plan)
+            if (unresolved.isNotEmpty()) {
+                _uiState.update {
+                    it.copy(
+                        errorMessage = "Choose a day number for ${unresolved.size} transport leg(s) in the preview before importing (or turn off \"Include transportation as stops\")."
+                    )
+                }
+                return
+            }
+        }
+
         val incomingItems = PdfPlanParserValidator.toItineraryRequests(
             plan = plan,
             includeTransportationAsStops = state.includeTransportationAsStops
@@ -1027,6 +1101,7 @@ class PdfImportViewModel(
             _uiState.update {
                 it.copy(
                     existingGroupItinerary = emptyList(),
+                    existingGroupBudget = null,
                     detectedDuplicates = emptyList(),
                     showConfirmDialog = true,
                     errorMessage = null
@@ -1050,6 +1125,7 @@ class PdfImportViewModel(
 
         viewModelScope.launch {
             _uiState.update { it.copy(isCheckingExistingItinerary = true, errorMessage = null) }
+            val existingBudget = repository.getGroupBudgetSnapshot(groupId).getOrNull()
             repository.getGroupItinerarySnapshot(groupId)
                 .onSuccess { existing ->
                     val duplicates = PdfPlanParserValidator.detectDuplicates(existing, incomingItems)
@@ -1057,6 +1133,7 @@ class PdfImportViewModel(
                         it.copy(
                             isCheckingExistingItinerary = false,
                             existingGroupItinerary = existing,
+                            existingGroupBudget = existingBudget,
                             detectedDuplicates = duplicates,
                             conflictStrategy = if (duplicates.isNotEmpty()) {
                                 ImportConflictStrategy.MERGE_SKIP_DUPLICATES
@@ -1091,34 +1168,42 @@ class PdfImportViewModel(
             try {
                 val targetGroup: TravelGroup = when (state.targetMode) {
                     ImportTargetMode.CREATE_NEW_GROUP -> {
-                        val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-                        val tripName = plan.tripName?.takeIf { it.isNotBlank() }
-                            ?: plan.destination?.let { "$it Trip" }
-                            ?: "Imported Trip Plan"
-                        val dest = plan.destination?.takeIf { it.isNotBlank() } ?: "Destination TBD"
-                        val start = plan.startDate?.takeIf { it.isNotBlank() } ?: today
-                        val end = plan.endDate?.takeIf { it.isNotBlank() } ?: start
-                        val descNotes = buildList {
-                            if (plan.accommodations.isNotEmpty()) {
-                                add("Stay: ${plan.accommodations.joinToString(", ") { it.name }}")
-                            }
-                            if (plan.notes.isNotEmpty()) {
-                                add(plan.notes.take(2).joinToString(" • "))
-                            }
-                        }.joinToString("\n").take(450)
+                        // Item 3: Reuse the already-created group if retrying after a partial failure.
+                        val existingRetryGroup = state.createdGroupForRetry
+                        if (existingRetryGroup != null) {
+                            existingRetryGroup
+                        } else {
+                            val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+                            val tripName = plan.tripName?.takeIf { it.isNotBlank() }
+                                ?: plan.destination?.let { "$it Trip" }
+                                ?: "Imported Trip Plan"
+                            val dest = plan.destination?.takeIf { it.isNotBlank() } ?: "Destination TBD"
+                            val start = plan.startDate?.takeIf { it.isNotBlank() } ?: today
+                            val end = plan.endDate?.takeIf { it.isNotBlank() } ?: start
+                            val descNotes = buildList {
+                                if (plan.accommodations.isNotEmpty()) {
+                                    add("Stay: ${plan.accommodations.joinToString(", ") { it.name }}")
+                                }
+                                if (plan.notes.isNotEmpty()) {
+                                    add(plan.notes.take(2).joinToString(" • "))
+                                }
+                            }.joinToString("\n").take(450)
 
-                        repository.createGroup(
-                            CreateGroupRequest(
-                                name = tripName.take(100),
-                                destination = dest.take(120),
-                                startDate = start,
-                                endDate = end,
-                                description = descNotes,
-                                currency = Formatters.DEFAULT_CURRENCY_CODE,
-                                destinationLatitude = plan.destinationLatitude,
-                                destinationLongitude = plan.destinationLongitude
-                            )
-                        ).getOrThrow()
+                            val created = repository.createGroup(
+                                CreateGroupRequest(
+                                    name = tripName.take(100),
+                                    destination = dest.take(120),
+                                    startDate = start,
+                                    endDate = end,
+                                    description = descNotes,
+                                    currency = Formatters.DEFAULT_CURRENCY_CODE,
+                                    destinationLatitude = plan.destinationLatitude,
+                                    destinationLongitude = plan.destinationLongitude
+                                )
+                            ).getOrThrow()
+                            _uiState.update { it.copy(createdGroupForRetry = created) }
+                            created
+                        }
                     }
                     ImportTargetMode.EXISTING_GROUP -> {
                         val found = state.userGroups.firstOrNull { it.id == state.selectedGroupId }
@@ -1167,7 +1252,8 @@ class PdfImportViewModel(
                     val budgetRes = repository.saveTripBudget(
                         groupId = targetGroup.id,
                         totalBudget = budgetEstimate,
-                        memberLimits = emptyMap()
+                        memberLimits = emptyMap(),
+                        preserveMemberLimits = state.targetMode == ImportTargetMode.EXISTING_GROUP
                     )
                     if (budgetRes.isSuccess) {
                         savedBudgetAmount = budgetEstimate
@@ -1198,6 +1284,7 @@ class PdfImportViewModel(
                     it.copy(
                         isImporting = false,
                         showConfirmDialog = false,
+                        createdGroupForRetry = null,
                         step = PdfImportStep.SUCCESS,
                         importSuccess = PdfImportSuccessSummary(
                             groupId = targetGroup.id,
@@ -1216,10 +1303,11 @@ class PdfImportViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                // Keep confirm dialog open so the error is shown inline and retrying reuses createdGroupForRetry.
                 _uiState.update {
                     it.copy(
                         isImporting = false,
-                        showConfirmDialog = false,
+                        showConfirmDialog = true,
                         errorMessage = e.message ?: "Failed to import itinerary. Please try again."
                     )
                 }

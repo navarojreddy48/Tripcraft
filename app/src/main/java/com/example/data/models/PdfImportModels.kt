@@ -90,8 +90,13 @@ data class ExtractedTransport(
     val departureTime: String? = null,
     val arrivalTime: String? = null,
     val distanceText: String? = null,
-    val notes: String = ""
-)
+    val notes: String = "",
+    val dayNumber: Int? = null,
+    val date: String? = null
+) {
+    val hasAssignedDay: Boolean
+        get() = dayNumber != null && dayNumber in 1..60
+}
 
 data class ExtractedAccommodation(
     val id: String = UUID.randomUUID().toString(),

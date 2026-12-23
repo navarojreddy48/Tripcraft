@@ -191,14 +191,16 @@ object PdfDocumentReader {
     }
 
     /**
-     * Renders PDF pages to crisp white-background Bitmaps for large PDFs (> 10 MB) or image-heavy scans.
+     * Renders a specific range of PDF pages to crisp white-background Bitmaps so large PDFs
+     * (> 10 MB) can be processed in memory-safe batches covering EVERY page.
      * Always deletes the temporary file immediately upon completion.
      */
-    fun renderPagesToBitmaps(
+    fun renderPageRangeToBitmaps(
         context: Context,
         pdfBytes: ByteArray,
-        maxPages: Int = MAX_RENDERED_PAGES,
-        maxDimensionPx: Int = 1440
+        startPageIndex: Int,
+        pageCount: Int,
+        maxDimensionPx: Int = 1280
     ): List<Bitmap> {
         val tempFile = File.createTempFile("tp_pdf_render_", ".pdf", context.cacheDir)
         val bitmaps = mutableListOf<Bitmap>()
@@ -206,8 +208,9 @@ object PdfDocumentReader {
             tempFile.writeBytes(pdfBytes)
             ParcelFileDescriptor.open(tempFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
                 PdfRenderer(pfd).use { renderer ->
-                    val count = minOf(renderer.pageCount, maxPages)
-                    for (i in 0 until count) {
+                    val safeStart = startPageIndex.coerceIn(0, renderer.pageCount)
+                    val safeEnd = (safeStart + pageCount.coerceAtLeast(0)).coerceAtMost(renderer.pageCount)
+                    for (i in safeStart until safeEnd) {
                         renderer.openPage(i).use { page ->
                             val scale = minOf(
                                 maxDimensionPx.toFloat() / page.width.coerceAtLeast(1),
@@ -232,4 +235,20 @@ object PdfDocumentReader {
             runCatching { tempFile.delete() }
         }
     }
+
+    /**
+     * Renders PDF pages to crisp white-background Bitmaps for large PDFs (> 10 MB) or image-heavy scans.
+     */
+    fun renderPagesToBitmaps(
+        context: Context,
+        pdfBytes: ByteArray,
+        maxPages: Int = MAX_RENDERED_PAGES,
+        maxDimensionPx: Int = 1440
+    ): List<Bitmap> = renderPageRangeToBitmaps(
+        context = context,
+        pdfBytes = pdfBytes,
+        startPageIndex = 0,
+        pageCount = maxPages,
+        maxDimensionPx = maxDimensionPx
+    )
 }

@@ -45,7 +45,14 @@ object PdfPlanParserValidator {
         val rawSummary = root.optNullableString("extracted_raw_summary")?.take(4000).orEmpty()
 
         val days = parseDays(root.optList("days"))
-        val transportation = parseTransport(root.optList("transportation"))
+        val rawTransportation = parseTransport(root.optList("transportation"))
+        val transportation = rawTransportation.map { t ->
+            if (t.dayNumber != null) t
+            else {
+                val inferred = inferTransportDayNumber(t, days, startDate)
+                if (inferred != null) t.copy(dayNumber = inferred) else t
+            }
+        }
         val accommodations = parseAccommodations(root.optList("accommodations"))
         val estimatedExpenses = parseEstimatedExpenses(root.optList("estimated_expenses"))
         val notes = parseStringList(root.optList("notes"), maxItems = 30, maxLen = 300)
@@ -80,7 +87,8 @@ object PdfPlanParserValidator {
             message == "Trip end date not found in PDF" ||
             message == "No day-wise activities were found in this PDF" ||
             message.endsWith("activity time(s) marked as flexible — verify if needed") ||
-            message.endsWith("activity location(s) missing")
+            message.endsWith("activity location(s) missing") ||
+            message.endsWith("transport leg(s) need a day assigned")
     }
 
     fun computeMissingFields(plan: ExtractedTravelPlan): List<String> {
@@ -103,7 +111,148 @@ object PdfPlanParserValidator {
             if (missingTimes > 0) missing.add("$missingTimes activity time(s) marked as flexible — verify if needed")
             if (missingLocations > 0) missing.add("$missingLocations activity location(s) missing")
         }
+        val unassignedTransport = unresolvedTransports(plan).size
+        if (unassignedTransport > 0) {
+            missing.add("$unassignedTransport transport leg(s) need a day assigned")
+        }
         return missing.toList()
+    }
+
+    fun resolveTransportDay(transport: ExtractedTransport, plan: ExtractedTravelPlan): Int? {
+        if (transport.dayNumber != null && transport.dayNumber in 1..60) {
+            return transport.dayNumber
+        }
+        return inferTransportDayNumber(transport, plan.days, plan.startDate)
+    }
+
+    fun unresolvedTransports(plan: ExtractedTravelPlan): List<ExtractedTransport> {
+        return plan.transportation.filter { resolveTransportDay(it, plan) == null }
+    }
+
+    private fun inferTransportDayNumber(
+        transport: ExtractedTransport,
+        days: List<ExtractedDay>,
+        tripStartDate: String?
+    ): Int? {
+        val date = transport.date?.trim().takeIf { !it.isNullOrBlank() && ISO_DATE_REGEX.matches(it) } ?: return null
+        days.firstOrNull { it.date == date }?.let { return it.dayNumber.coerceIn(1, 60) }
+        val start = tripStartDate?.trim().takeIf { !it.isNullOrBlank() && ISO_DATE_REGEX.matches(it) } ?: return null
+        val startMs = Formatters.isoDateToEpochMillis(start) ?: return null
+        val targetMs = Formatters.isoDateToEpochMillis(date) ?: return null
+        val diffDays = ((targetMs - startMs) / 86_400_000L).toInt()
+        return if (diffDays in 0..59) diffDays + 1 else null
+    }
+
+    /**
+     * Merges batch-extracted plans from multi-batch large PDFs (> 10 MB) into a single coherent plan.
+     */
+    fun mergeExtractedPlans(
+        plans: List<ExtractedTravelPlan>,
+        sourceFileName: String,
+        sourcePageCount: Int,
+        skippedWarnings: List<String> = emptyList()
+    ): ExtractedTravelPlan {
+        if (plans.isEmpty()) {
+            return ExtractedTravelPlan(
+                isRelevantTravelPlan = false,
+                sourceFileName = sourceFileName,
+                sourcePageCount = sourcePageCount,
+                missingFields = skippedWarnings
+            )
+        }
+        val tripName = plans.firstNotNullOfOrNull { it.tripName?.takeIf(String::isNotBlank) }
+        val destination = plans.firstNotNullOfOrNull { it.destination?.takeIf(String::isNotBlank) }
+        val startDate = plans.mapNotNull { it.startDate?.takeIf(ISO_DATE_REGEX::matches) }.minOrNull()
+        val endDate = plans.mapNotNull { it.endDate?.takeIf(ISO_DATE_REGEX::matches) }.maxOrNull()
+        val estimatedBudget = plans.firstNotNullOfOrNull { it.estimatedBudget?.takeIf { b -> b > 0.0 } }
+
+        val mergedDaysMap = sortedMapOf<Int, ExtractedDay>()
+        for (plan in plans) {
+            for (day in plan.days) {
+                val safeDay = day.dayNumber.coerceIn(1, 60)
+                val existing = mergedDaysMap[safeDay]
+                if (existing == null) {
+                    mergedDaysMap[safeDay] = day.copy(dayNumber = safeDay)
+                } else {
+                    val existingActKeys = existing.activities.map {
+                        "${normalizeForComparison(it.name)}|${normalizeForComparison(it.startTime.orEmpty())}"
+                    }.toMutableSet()
+                    val combinedActivities = existing.activities + day.activities.filter { act ->
+                        val key = "${normalizeForComparison(act.name)}|${normalizeForComparison(act.startTime.orEmpty())}"
+                        existingActKeys.add(key)
+                    }
+                    val existingMealKeys = existing.meals.map {
+                        "${it.type}|${normalizeForComparison(it.location)}|${normalizeForComparison(it.time.orEmpty())}"
+                    }.toMutableSet()
+                    val combinedMeals = existing.meals + day.meals.filter { meal ->
+                        val key = "${meal.type}|${normalizeForComparison(meal.location)}|${normalizeForComparison(meal.time.orEmpty())}"
+                        existingMealKeys.add(key)
+                    }
+                    mergedDaysMap[safeDay] = existing.copy(
+                        date = existing.date ?: day.date,
+                        activities = combinedActivities,
+                        meals = combinedMeals
+                    )
+                }
+            }
+        }
+        val mergedDays = mergedDaysMap.values.toList()
+
+        val seenTransport = mutableSetOf<String>()
+        val mergedTransport = mutableListOf<ExtractedTransport>()
+        for (plan in plans) {
+            for (t in plan.transportation) {
+                val resolved = if (t.dayNumber != null) t else {
+                    inferTransportDayNumber(t, mergedDays, startDate)?.let { t.copy(dayNumber = it) } ?: t
+                }
+                val key = "${normalizeForComparison(resolved.mode)}|${normalizeForComparison(resolved.from)}|${normalizeForComparison(resolved.to)}|${resolved.dayNumber ?: resolved.date.orEmpty()}|${resolved.departureTime.orEmpty()}"
+                if (seenTransport.add(key)) {
+                    mergedTransport.add(resolved)
+                }
+            }
+        }
+
+        val seenStay = mutableSetOf<String>()
+        val mergedStays = mutableListOf<ExtractedAccommodation>()
+        for (plan in plans) {
+            for (s in plan.accommodations) {
+                val key = "${normalizeForComparison(s.name)}|${s.checkIn.orEmpty()}|${s.checkOut.orEmpty()}"
+                if (seenStay.add(key)) mergedStays.add(s)
+            }
+        }
+
+        val seenExp = mutableSetOf<String>()
+        val mergedExpenses = mutableListOf<ExtractedExpenseEstimate>()
+        for (plan in plans) {
+            for (e in plan.estimatedExpenses) {
+                val key = "${e.category}|${TravelFinanceCalculator.toPaise(e.amount)}|${normalizeForComparison(e.note)}"
+                if (seenExp.add(key)) mergedExpenses.add(e)
+            }
+        }
+
+        val mergedNotes = plans.flatMap { it.notes }.map { it.trim() }.filter { it.isNotBlank() }.distinct().take(40)
+        val mergedSummary = plans.map { it.extractedRawSummary.trim() }.filter { it.isNotBlank() }.joinToString("\n\n").take(4000)
+        val combinedMissing = (plans.flatMap { it.missingFields } + skippedWarnings).distinct()
+
+        val merged = ExtractedTravelPlan(
+            tripName = tripName,
+            destination = destination,
+            startDate = startDate,
+            endDate = endDate,
+            currency = Formatters.DEFAULT_CURRENCY_CODE,
+            estimatedBudget = estimatedBudget,
+            days = mergedDays,
+            transportation = mergedTransport,
+            accommodations = mergedStays,
+            estimatedExpenses = mergedExpenses,
+            notes = mergedNotes,
+            missingFields = combinedMissing,
+            extractedRawSummary = mergedSummary,
+            isRelevantTravelPlan = plans.any { it.isRelevantTravelPlan },
+            sourceFileName = sourceFileName,
+            sourcePageCount = sourcePageCount
+        )
+        return merged.copy(missingFields = computeMissingFields(merged))
     }
 
     /**
@@ -174,8 +323,9 @@ object PdfPlanParserValidator {
         }
 
         if (includeTransportationAsStops && plan.transportation.isNotEmpty()) {
-            val defaultDay = sortedDays.firstOrNull()?.dayNumber?.coerceIn(1, 60) ?: 1
+            val fallbackDay = sortedDays.firstOrNull()?.dayNumber?.coerceIn(1, 60) ?: 1
             for (t in plan.transportation) {
+                val targetDay = (resolveTransportDay(t, plan) ?: fallbackDay).coerceIn(1, 60)
                 val routeTitle = buildString {
                     append(t.mode.ifBlank { "Transit" }.trim())
                     if (t.from.isNotBlank() || t.to.isNotBlank()) {
@@ -195,7 +345,7 @@ object PdfPlanParserValidator {
 
                 requests.add(
                     CreateItineraryItemRequest(
-                        dayNumber = defaultDay,
+                        dayNumber = targetDay,
                         title = routeTitle,
                         description = notes,
                         location = t.to.ifBlank { t.from }.trim().take(200),
@@ -377,6 +527,8 @@ object PdfPlanParserValidator {
             val arr = obj.optNullableString("arrival_time")?.take(40)
             val dist = obj.optNullableString("distance")?.take(40)
             val notes = obj.optNullableString("notes")?.take(300).orEmpty()
+            val dayNumber = obj.optNullablePositiveInt("day_number")?.coerceIn(1, 60)
+            val date = sanitizeIsoDate(obj.optNullableString("date"))
             if (mode.isNotBlank() || from.isNotBlank() || to.isNotBlank() || notes.isNotBlank()) {
                 result.add(
                     ExtractedTransport(
@@ -386,7 +538,9 @@ object PdfPlanParserValidator {
                         departureTime = dep,
                         arrivalTime = arr,
                         distanceText = dist,
-                        notes = notes
+                        notes = notes,
+                        dayNumber = dayNumber,
+                        date = date
                     )
                 )
             }

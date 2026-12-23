@@ -35,10 +35,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import com.example.R
 import com.example.ui.components.EmptyStateCard
 import com.example.ui.components.ErrorBanner
@@ -70,8 +72,8 @@ private enum class GroupListTab(val label: String) {
 fun GroupsScreen(
     uiState: DashboardUiState,
     onRefresh: () -> Unit,
-    onCreateGroup: (String, String, String, String, String, Double?, Double?) -> Unit,
-    onJoinGroup: (String) -> Unit,
+    onCreateGroup: (String, String, String, String, String, Double?, Double?, () -> Unit, (String) -> Unit) -> Unit,
+    onJoinGroup: (String, () -> Unit, (String) -> Unit) -> Unit,
     onOpenGroup: (String) -> Unit,
     onSearchPlaces: (String, (Result<List<GeocodedLocation>>) -> Unit) -> Unit = { _, cb ->
         cb(Result.failure(IllegalStateException("Place search unavailable.")))
@@ -79,8 +81,8 @@ fun GroupsScreen(
     onImportFromPdf: () -> Unit = {},
     onClearFeedback: () -> Unit = {}
 ) {
-    var showCreateDialog by remember { mutableStateOf(false) }
-    var showJoinDialog by remember { mutableStateOf(false) }
+    var showCreateDialog by rememberSaveable { mutableStateOf(false) }
+    var showJoinDialog by rememberSaveable { mutableStateOf(false) }
     var selectedTab by remember { mutableStateOf(GroupListTab.ACTIVE) }
 
     val displayedGroups = remember(uiState.groups, selectedTab) {
@@ -232,9 +234,8 @@ fun GroupsScreen(
             isSubmitting = uiState.isSubmittingAction,
             onSearchPlaces = onSearchPlaces,
             onDismiss = { showCreateDialog = false },
-            onCreate = { name, destination, start, end, desc, lat, lon ->
-                onCreateGroup(name, destination, start, end, desc, lat, lon)
-                showCreateDialog = false
+            onCreate = { name, destination, start, end, desc, lat, lon, onSuccess, onError ->
+                onCreateGroup(name, destination, start, end, desc, lat, lon, onSuccess, onError)
             },
             onImportFromPdf = {
                 showCreateDialog = false
@@ -247,9 +248,8 @@ fun GroupsScreen(
         JoinGroupDialog(
             isSubmitting = uiState.isSubmittingAction,
             onDismiss = { showJoinDialog = false },
-            onJoin = { code ->
-                onJoinGroup(code)
-                showJoinDialog = false
+            onJoin = { code, onSuccess, onError ->
+                onJoinGroup(code, onSuccess, onError)
             }
         )
     }
@@ -259,26 +259,30 @@ fun GroupsScreen(
 fun CreateGroupDialog(
     isSubmitting: Boolean,
     onDismiss: () -> Unit,
-    onCreate: (String, String, String, String, String, Double?, Double?) -> Unit,
+    onCreate: (String, String, String, String, String, Double?, Double?, () -> Unit, (String) -> Unit) -> Unit,
     onSearchPlaces: (String, (Result<List<GeocodedLocation>>) -> Unit) -> Unit = { _, cb ->
         cb(Result.failure(IllegalStateException("Place search unavailable.")))
     },
     onImportFromPdf: (() -> Unit)? = null
 ) {
-    var name by remember { mutableStateOf("") }
-    var destination by remember { mutableStateOf("") }
-    var destinationLat by remember { mutableStateOf<Double?>(null) }
-    var destinationLon by remember { mutableStateOf<Double?>(null) }
-    var startDate by remember { mutableStateOf("") }
-    var endDate by remember { mutableStateOf("") }
-    var description by remember { mutableStateOf("") }
-    var showPlacePicker by remember { mutableStateOf(false) }
-    var validationError by remember { mutableStateOf<String?>(null) }
+    var name by rememberSaveable { mutableStateOf("") }
+    var destination by rememberSaveable { mutableStateOf("") }
+    var destinationLat by rememberSaveable { mutableStateOf<Double?>(null) }
+    var destinationLon by rememberSaveable { mutableStateOf<Double?>(null) }
+    var startDate by rememberSaveable { mutableStateOf("") }
+    var endDate by rememberSaveable { mutableStateOf("") }
+    var description by rememberSaveable { mutableStateOf("") }
+    var showPlacePicker by rememberSaveable { mutableStateOf(false) }
+    var validationError by rememberSaveable { mutableStateOf<String?>(null) }
 
     val dateOrderInvalid = Formatters.isEndDateBeforeStartDate(startDate, endDate)
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isSubmitting) onDismiss() },
+        properties = DialogProperties(
+            dismissOnBackPress = !isSubmitting,
+            dismissOnClickOutside = !isSubmitting
+        ),
         containerColor = CardBackground,
         title = {
             Text(
@@ -292,7 +296,7 @@ fun CreateGroupDialog(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 if (validationError != null) {
-                    ErrorBanner(message = validationError!!)
+                    ErrorBanner(message = validationError!!, onDismiss = { validationError = null })
                 }
                 TravelTextField(
                     value = name,
@@ -387,6 +391,7 @@ fun CreateGroupDialog(
             PrimaryButton(
                 text = "Create",
                 isLoading = isSubmitting,
+                enabled = !isSubmitting,
                 onClick = {
                     when {
                         name.isBlank() || destination.isBlank() || startDate.isBlank() || endDate.isBlank() -> {
@@ -398,14 +403,27 @@ fun CreateGroupDialog(
                         destinationLat == null || destinationLon == null -> {
                             validationError = "Tap \"Search & Choose Place\" to pick the exact destination from the list."
                         }
-                        else -> onCreate(name, destination, startDate, endDate, description, destinationLat, destinationLon)
+                        else -> {
+                            validationError = null
+                            onCreate(
+                                name,
+                                destination,
+                                startDate,
+                                endDate,
+                                description,
+                                destinationLat,
+                                destinationLon,
+                                onDismiss,
+                                { err -> validationError = err }
+                            )
+                        }
                     }
                 },
                 testTag = "confirm_create_group_button"
             )
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(onClick = onDismiss, enabled = !isSubmitting) {
                 Text("Cancel", color = SecondaryText)
             }
         }
@@ -433,13 +451,17 @@ fun CreateGroupDialog(
 fun JoinGroupDialog(
     isSubmitting: Boolean,
     onDismiss: () -> Unit,
-    onJoin: (String) -> Unit
+    onJoin: (String, () -> Unit, (String) -> Unit) -> Unit
 ) {
-    var inviteCode by remember { mutableStateOf("") }
-    var errorText by remember { mutableStateOf<String?>(null) }
+    var inviteCode by rememberSaveable { mutableStateOf("") }
+    var errorText by rememberSaveable { mutableStateOf<String?>(null) }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isSubmitting) onDismiss() },
+        properties = DialogProperties(
+            dismissOnBackPress = !isSubmitting,
+            dismissOnClickOutside = !isSubmitting
+        ),
         containerColor = CardBackground,
         title = {
             Text(
@@ -471,18 +493,24 @@ fun JoinGroupDialog(
             PrimaryButton(
                 text = "Join Group",
                 isLoading = isSubmitting,
+                enabled = !isSubmitting,
                 onClick = {
                     if (inviteCode.trim().length < 4) {
                         errorText = "Enter a valid invitation code."
                     } else {
-                        onJoin(inviteCode.trim())
+                        errorText = null
+                        onJoin(
+                            inviteCode.trim(),
+                            onDismiss,
+                            { err -> errorText = err }
+                        )
                     }
                 },
                 testTag = "confirm_join_group_button"
             )
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(onClick = onDismiss, enabled = !isSubmitting) {
                 Text("Cancel", color = SecondaryText)
             }
         }

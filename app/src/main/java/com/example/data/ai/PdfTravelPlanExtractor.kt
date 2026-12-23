@@ -28,6 +28,7 @@ import kotlinx.coroutines.withTimeout
 private const val TAG = "PdfTravelPlanExtractor"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
 private const val FALLBACK_TIMEOUT_MS = 35_000L
+private const val RENDER_BATCH_SIZE = 6
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -74,7 +75,8 @@ class FirebasePdfTravelPlanExtractor : TravelPlanAiExtractor {
             6. Extract estimated costs in INR (numeric value only, e.g., 2500 for ₹2,500 or Rs. 2,500). Distinguish clearly as estimates.
             7. List any missing or ambiguous fields in missing_fields.
             8. Provide a concise factual excerpt of key source text in extracted_raw_summary for user verification.
-            9. If the PDF is NOT a travel plan, itinerary, tour schedule, or trip document (e.g., bank statement, homework, unrelated manual), set is_relevant_travel_plan = false and return empty arrays.
+            9. For every transportation entry, extract day_number (1-based trip day) and/or ISO date (YYYY-MM-DD) when stated or clearly tied to a day; otherwise return null (do NOT default to Day 1).
+            10. If the PDF is NOT a travel plan, itinerary, tour schedule, or trip document (e.g., bank statement, homework, unrelated manual), set is_relevant_travel_plan = false and return empty arrays.
             """.trimIndent()
         )
     }
@@ -132,12 +134,14 @@ class FirebasePdfTravelPlanExtractor : TravelPlanAiExtractor {
                         "mode" to Schema.string(description = "Flight, Train, Cab, Bus, Ferry, etc."),
                         "from" to Schema.string(description = "Origin place"),
                         "to" to Schema.string(description = "Destination place"),
+                        "day_number" to Schema.integer(description = "1-based trip day number if stated or clearly associated, else null", nullable = true),
+                        "date" to Schema.string(description = "ISO YYYY-MM-DD travel date if stated, else null", nullable = true),
                         "departure_time" to Schema.string(nullable = true),
                         "arrival_time" to Schema.string(nullable = true),
                         "distance" to Schema.string(description = "Travel distance if stated, e.g. 120 km", nullable = true),
                         "notes" to Schema.string(description = "Carrier, train/flight number, or transfer note")
                     ),
-                    optionalProperties = listOf("departure_time", "arrival_time", "distance")
+                    optionalProperties = listOf("day_number", "date", "departure_time", "arrival_time", "distance")
                 )
             ),
             "accommodations" to Schema.array(
@@ -247,58 +251,140 @@ class FirebasePdfTravelPlanExtractor : TravelPlanAiExtractor {
         onProgress: (String) -> Unit
     ): Result<ExtractedTravelPlan> {
         return try {
+            currentCoroutineContext().ensureActive()
             onProgress("Preparing ${pdfFile.pageCount}-page PDF for AI analysis...")
             val usePageBitmaps = pdfFile.sizeBytes > PdfDocumentReader.MAX_INLINE_PDF_BYTES
-            val renderedBitmaps = if (usePageBitmaps) {
-                onProgress("Rendering large PDF pages for visual OCR...")
-                withContext(Dispatchers.IO) {
-                    PdfDocumentReader.renderPagesToBitmaps(context, pdfFile.pdfBytes)
-                }
-            } else {
-                emptyList()
-            }
 
-            try {
-                val requestContent = content {
-                    if (usePageBitmaps && renderedBitmaps.isNotEmpty()) {
-                        renderedBitmaps.forEach { bmp -> image(bmp) }
-                    } else {
-                        inlineData(pdfFile.pdfBytes, "application/pdf")
+            if (usePageBitmaps) {
+                val batchPlans = mutableListOf<ExtractedTravelPlan>()
+                val skippedWarnings = mutableListOf<String>()
+                val totalBatches = ((pdfFile.pageCount + RENDER_BATCH_SIZE - 1) / RENDER_BATCH_SIZE).coerceAtLeast(1)
+
+                for (batchIndex in 0 until totalBatches) {
+                    currentCoroutineContext().ensureActive()
+                    val startPage = batchIndex * RENDER_BATCH_SIZE
+                    val count = minOf(RENDER_BATCH_SIZE, pdfFile.pageCount - startPage)
+                    val endPage = startPage + count
+                    onProgress("Rendering pages ${startPage + 1}–$endPage of ${pdfFile.pageCount} (batch ${batchIndex + 1}/$totalBatches)...")
+
+                    val renderedBitmaps = withContext(Dispatchers.IO) {
+                        PdfDocumentReader.renderPageRangeToBitmaps(
+                            context = context,
+                            pdfBytes = pdfFile.pdfBytes,
+                            startPageIndex = startPage,
+                            pageCount = count
+                        )
                     }
-                    text(
-                        "Extract the complete structured travel plan from the attached PDF document " +
-                            "(filename: ${pdfFile.fileName}, ${pdfFile.pageCount} page(s)). " +
-                            "Use visual OCR on any scanned pages or tables, preserve day order, keep missing values null, " +
-                            "and express extracted cost estimates in INR."
+
+                    try {
+                        currentCoroutineContext().ensureActive()
+                        if (renderedBitmaps.isEmpty()) {
+                            skippedWarnings.add("Pages ${startPage + 1}–$endPage could not be rendered and were skipped.")
+                            continue
+                        }
+                        val requestContent = content {
+                            renderedBitmaps.forEach { bmp -> image(bmp) }
+                            text(
+                                "Extract travel itinerary data from pages ${startPage + 1} to $endPage " +
+                                    "of ${pdfFile.pageCount} (filename: ${pdfFile.fileName}). " +
+                                    "Use visual OCR on any scanned pages or tables, keep exact day numbers if shown, " +
+                                    "include day_number/date on transportation when present (otherwise null), " +
+                                    "keep missing values null, and express cost estimates in INR."
+                            )
+                        }
+                        onProgress("Analyzing pages ${startPage + 1}–$endPage of ${pdfFile.pageCount} (batch ${batchIndex + 1}/$totalBatches)...")
+                        val rawJson = runWithFallback { model ->
+                            val buffer = StringBuilder()
+                            model.generateContentStream(requestContent).collect { chunk ->
+                                currentCoroutineContext().ensureActive()
+                                val delta = chunk.text
+                                if (!delta.isNullOrEmpty()) {
+                                    buffer.append(delta)
+                                }
+                            }
+                            buffer.toString()
+                        }
+                        if (rawJson.isBlank()) {
+                            skippedWarnings.add("Pages ${startPage + 1}–$endPage returned an empty response and were skipped.")
+                            continue
+                        }
+                        batchPlans.add(
+                            PdfPlanParserValidator.parseAndValidate(
+                                jsonString = rawJson,
+                                sourceFileName = pdfFile.fileName,
+                                sourcePageCount = pdfFile.pageCount
+                            )
+                        )
+                    } catch (e: CancellationException) {
+                        if (e is TimeoutCancellationException) {
+                            currentCoroutineContext().ensureActive()
+                            skippedWarnings.add("Pages ${startPage + 1}–$endPage timed out and were skipped — review or retry.")
+                        } else {
+                            throw e
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Batch ${batchIndex + 1} (pages ${startPage + 1}-$endPage) failed", e)
+                        skippedWarnings.add("Pages ${startPage + 1}–$endPage could not be read and were skipped (${e.localizedMessage ?: "error"}).")
+                    } finally {
+                        renderedBitmaps.forEach { runCatching { it.recycle() } }
+                    }
+                }
+
+                if (batchPlans.isEmpty()) {
+                    return Result.failure(
+                        IllegalStateException(
+                            skippedWarnings.firstOrNull()
+                                ?: "Could not extract travel details from this large PDF. Please retry."
+                        )
                     )
                 }
 
-                onProgress("Analyzing itinerary, tables & schedules with Gemini AI...")
-                val rawJson = runWithFallback { model ->
-                    val buffer = StringBuilder()
-                    model.generateContentStream(requestContent).collect { chunk ->
-                        val delta = chunk.text
-                        if (!delta.isNullOrEmpty()) {
-                            buffer.append(delta)
-                        }
-                    }
-                    buffer.toString()
-                }
-
-                if (rawJson.isBlank()) {
-                    return Result.failure(IllegalStateException("AI extraction returned an empty response. Please retry."))
-                }
-
-                onProgress("Validating extracted travel schedule...")
-                val parsed = PdfPlanParserValidator.parseAndValidate(
-                    jsonString = rawJson,
+                onProgress("Combining extracted schedule across ${pdfFile.pageCount} page(s)...")
+                val merged = PdfPlanParserValidator.mergeExtractedPlans(
+                    plans = batchPlans,
                     sourceFileName = pdfFile.fileName,
-                    sourcePageCount = pdfFile.pageCount
+                    sourcePageCount = pdfFile.pageCount,
+                    skippedWarnings = skippedWarnings
                 )
-                Result.success(parsed)
-            } finally {
-                renderedBitmaps.forEach { runCatching { it.recycle() } }
+                return Result.success(merged)
             }
+
+            val requestContent = content {
+                inlineData(pdfFile.pdfBytes, "application/pdf")
+                text(
+                    "Extract the complete structured travel plan from the attached PDF document " +
+                        "(filename: ${pdfFile.fileName}, ${pdfFile.pageCount} page(s)). " +
+                        "Use visual OCR on any scanned pages or tables, preserve day order, " +
+                        "include day_number/date for each transportation entry when stated (otherwise null), " +
+                        "keep missing values null, and express extracted cost estimates in INR."
+                )
+            }
+
+            onProgress("Analyzing itinerary, tables & schedules with Gemini AI...")
+            val rawJson = runWithFallback { model ->
+                val buffer = StringBuilder()
+                model.generateContentStream(requestContent).collect { chunk ->
+                    currentCoroutineContext().ensureActive()
+                    val delta = chunk.text
+                    if (!delta.isNullOrEmpty()) {
+                        buffer.append(delta)
+                    }
+                }
+                buffer.toString()
+            }
+
+            if (rawJson.isBlank()) {
+                return Result.failure(IllegalStateException("AI extraction returned an empty response. Please retry."))
+            }
+
+            currentCoroutineContext().ensureActive()
+            onProgress("Validating extracted travel schedule...")
+            val parsed = PdfPlanParserValidator.parseAndValidate(
+                jsonString = rawJson,
+                sourceFileName = pdfFile.fileName,
+                sourcePageCount = pdfFile.pageCount
+            )
+            Result.success(parsed)
         } catch (e: TimeoutCancellationException) {
             Log.e(TAG, "PDF extraction timed out after fallback attempt", e)
             Result.failure(IllegalStateException("AI extraction timed out. Please retry with a smaller PDF or stronger connection."))

@@ -40,6 +40,7 @@ import androidx.compose.material.icons.outlined.ReceiptLong
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -53,13 +54,16 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.launch
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -232,9 +236,9 @@ fun GroupExpensesSection(
     isLoadingReceipt: Boolean,
     activeCommentsExpense: Expense?,
     activeExpenseComments: List<ExpenseComment>,
-    onAddExpense: (String, Double, ExpenseCategory, String, List<String>, ReceiptAttachmentDraft?) -> Unit,
+    onAddExpense: (String, Double, ExpenseCategory, String, List<String>, ReceiptAttachmentDraft?, () -> Unit, (String) -> Unit) -> Unit,
     onApproveExpense: (String) -> Unit,
-    onRejectExpense: (String, String) -> Unit,
+    onRejectExpense: (String, String, () -> Unit, (String) -> Unit) -> Unit,
     onToggleAutoApprove: (Boolean) -> Unit,
     onOpenReceipt: (Expense) -> Unit,
     onDismissReceipt: () -> Unit,
@@ -242,32 +246,39 @@ fun GroupExpensesSection(
     onRemoveReceipt: (Expense) -> Unit,
     onOpenComments: (Expense) -> Unit,
     onCloseComments: () -> Unit,
-    onAddComment: (String, String) -> Unit,
+    onAddComment: (String, String, () -> Unit, (String) -> Unit) -> Unit,
     onEditComment: (String, String, String) -> Unit,
     onDeleteComment: (String, String) -> Unit
 ) {
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     var statusFilter by remember { mutableStateOf<ExpenseStatus?>(null) }
-    var showAddDialog by remember { mutableStateOf(false) }
-    var rejectingExpense by remember { mutableStateOf<Expense?>(null) }
-    var attachingExpense by remember { mutableStateOf<Expense?>(null) }
-    var quickAttachError by remember { mutableStateOf<String?>(null) }
+    var showAddDialog by rememberSaveable { mutableStateOf(false) }
+    var rejectingExpenseId by rememberSaveable { mutableStateOf<String?>(null) }
+    var attachingExpenseId by rememberSaveable { mutableStateOf<String?>(null) }
+    var isProcessingQuickReceipt by remember { mutableStateOf(false) }
+    var quickAttachError by rememberSaveable { mutableStateOf<String?>(null) }
 
     val quickDocPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
-        val target = attachingExpense
+        val targetId = attachingExpenseId
+        val target = expenses.firstOrNull { it.id == targetId }
+        attachingExpenseId = null
         if (uri != null && target != null) {
-            ReceiptFileHelper.readReceiptFromUri(context, uri)
-                .onSuccess { draft ->
+            isProcessingQuickReceipt = true
+            quickAttachError = null
+            coroutineScope.launch {
+                val result = ReceiptFileHelper.readReceiptFromUriAsync(context, uri)
+                isProcessingQuickReceipt = false
+                result.onSuccess { draft ->
                     quickAttachError = null
                     onReplaceReceipt(target, draft)
-                }
-                .onFailure { err ->
+                }.onFailure { err ->
                     quickAttachError = err.message ?: "Failed to attach receipt."
                 }
+            }
         }
-        attachingExpense = null
     }
 
     val filtered = remember(expenses, statusFilter) {
@@ -301,8 +312,38 @@ fun GroupExpensesSection(
             )
         }
 
+        if (isProcessingQuickReceipt) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = PrimaryIndigoSoft,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = PrimaryIndigo
+                    )
+                    Text(
+                        text = "Processing receipt...",
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            color = PrimaryIndigo,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    )
+                }
+            }
+        }
+
         if (quickAttachError != null) {
-            ErrorBanner(message = quickAttachError!!)
+            ErrorBanner(
+                message = quickAttachError!!,
+                onDismiss = { quickAttachError = null }
+            )
         }
 
         if (group != null) {
@@ -423,11 +464,13 @@ fun GroupExpensesSection(
                     selfApprovalBlockedMessage = blockedReason,
                     canAttachReceipt = canEditReceipt,
                     onApprove = { onApproveExpense(expense.id) },
-                    onReject = { rejectingExpense = expense },
+                    onReject = { rejectingExpenseId = expense.id },
                     onViewReceipt = { onOpenReceipt(expense) },
                     onAttachReceipt = {
-                        attachingExpense = expense
-                        quickDocPicker.launch(arrayOf("image/jpeg", "image/png", "application/pdf"))
+                        if (!isProcessingQuickReceipt) {
+                            attachingExpenseId = expense.id
+                            quickDocPicker.launch(arrayOf("image/jpeg", "image/png", "application/pdf"))
+                        }
                     },
                     onOpenComments = { onOpenComments(expense) }
                 )
@@ -441,20 +484,22 @@ fun GroupExpensesSection(
             defaultPayerId = currentUserId.ifBlank { members.firstOrNull()?.userId.orEmpty() },
             isSubmitting = isSubmittingExpense,
             onDismiss = { showAddDialog = false },
-            onSubmit = { desc, amount, category, payerId, splitIds, draft ->
-                onAddExpense(desc, amount, category, payerId, splitIds, draft)
-                showAddDialog = false
+            onSubmit = { desc, amount, category, payerId, splitIds, draft, onSuccess, onError ->
+                onAddExpense(desc, amount, category, payerId, splitIds, draft, onSuccess, onError)
             }
         )
     }
 
+    val rejectingExpense = remember(rejectingExpenseId, expenses) {
+        rejectingExpenseId?.let { id -> expenses.firstOrNull { it.id == id } }
+    }
     rejectingExpense?.let { target ->
         RejectExpenseDialog(
             expense = target,
-            onDismiss = { rejectingExpense = null },
-            onConfirmReject = { reason ->
-                onRejectExpense(target.id, reason)
-                rejectingExpense = null
+            isSubmitting = isBusy,
+            onDismiss = { rejectingExpenseId = null },
+            onConfirmReject = { reason, onSuccess, onError ->
+                onRejectExpense(target.id, reason, onSuccess, onError)
             }
         )
     }
@@ -482,7 +527,7 @@ fun GroupExpensesSection(
             currentUserId = currentUserId,
             currentUserRole = currentUserRole,
             isBusy = isBusy,
-            onAddComment = { text -> onAddComment(exp.id, text) },
+            onAddComment = { text, onSuccess, onError -> onAddComment(exp.id, text, onSuccess, onError) },
             onEditComment = { commentId, text -> onEditComment(exp.id, commentId, text) },
             onDeleteComment = { commentId -> onDeleteComment(exp.id, commentId) },
             onDismiss = onCloseComments
@@ -672,29 +717,39 @@ fun AddExpenseDialog(
     defaultPayerId: String,
     isSubmitting: Boolean,
     onDismiss: () -> Unit,
-    onSubmit: (String, Double, ExpenseCategory, String, List<String>, ReceiptAttachmentDraft?) -> Unit
+    onSubmit: (String, Double, ExpenseCategory, String, List<String>, ReceiptAttachmentDraft?, () -> Unit, (String) -> Unit) -> Unit
 ) {
     val context = LocalContext.current
-    var description by remember { mutableStateOf("") }
-    var amountText by remember { mutableStateOf("") }
-    var selectedCategory by remember { mutableStateOf(ExpenseCategory.FOOD) }
-    var selectedPayerId by remember { mutableStateOf(defaultPayerId) }
-    val selectedSplitIds = remember(members) {
-        mutableStateListOf<String>().apply { addAll(members.map { it.userId }) }
+    val coroutineScope = rememberCoroutineScope()
+    var description by rememberSaveable { mutableStateOf("") }
+    var amountText by rememberSaveable { mutableStateOf("") }
+    var selectedCategoryName by rememberSaveable { mutableStateOf(ExpenseCategory.FOOD.name) }
+    val selectedCategory = ExpenseCategory.entries.firstOrNull { it.name == selectedCategoryName } ?: ExpenseCategory.FOOD
+    var selectedPayerId by rememberSaveable(defaultPayerId) { mutableStateOf(defaultPayerId) }
+    val defaultSplitIds = remember(members) { members.map { it.userId }.joinToString(",") }
+    var selectedSplitCsv by rememberSaveable(defaultSplitIds) { mutableStateOf(defaultSplitIds) }
+    val selectedSplitIds = remember(selectedSplitCsv, members) {
+        val validIds = members.map { it.userId }.toSet()
+        selectedSplitCsv.split(",").filter { it.isNotBlank() && (validIds.isEmpty() || it in validIds) }
     }
     var receiptDraft by remember { mutableStateOf<ReceiptAttachmentDraft?>(null) }
-    var errorText by remember { mutableStateOf<String?>(null) }
+    var isProcessingReceipt by remember { mutableStateOf(false) }
+    var errorText by rememberSaveable { mutableStateOf<String?>(null) }
 
     val handleReceiptUri: (Uri?) -> Unit = { uri ->
         if (uri != null) {
-            ReceiptFileHelper.readReceiptFromUri(context, uri)
-                .onSuccess { draft ->
+            isProcessingReceipt = true
+            errorText = null
+            coroutineScope.launch {
+                val result = ReceiptFileHelper.readReceiptFromUriAsync(context, uri)
+                isProcessingReceipt = false
+                result.onSuccess { draft ->
                     receiptDraft = draft
                     errorText = null
-                }
-                .onFailure { err ->
+                }.onFailure { err ->
                     errorText = err.message ?: "Could not attach receipt."
                 }
+            }
         }
     }
 
@@ -710,9 +765,14 @@ fun AddExpenseDialog(
     val parsedAmount = amountText.toDoubleOrNull() ?: 0.0
     val splitCount = selectedSplitIds.size.coerceAtLeast(1)
     val perPerson = if (parsedAmount > 0.0) parsedAmount / splitCount else 0.0
+    val isLocked = isSubmitting || isProcessingReceipt
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isLocked) onDismiss() },
+        properties = DialogProperties(
+            dismissOnBackPress = !isLocked,
+            dismissOnClickOutside = !isLocked
+        ),
         containerColor = CardBackground,
         title = {
             Text(
@@ -726,11 +786,11 @@ fun AddExpenseDialog(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 if (errorText != null) {
-                    ErrorBanner(message = errorText!!)
+                    ErrorBanner(message = errorText!!, onDismiss = { errorText = null })
                 }
                 TravelTextField(
                     value = description,
-                    onValueChange = { description = it },
+                    onValueChange = { description = it; errorText = null },
                     label = "Description",
                     placeholder = "Dinner at Baga Beach Shack",
                     leadingIcon = Icons.Outlined.Description,
@@ -738,7 +798,7 @@ fun AddExpenseDialog(
                 )
                 TravelTextField(
                     value = amountText,
-                    onValueChange = { amountText = it },
+                    onValueChange = { amountText = it; errorText = null },
                     label = "Amount (₹ INR)",
                     placeholder = "1500",
                     leadingIcon = Icons.Outlined.CurrencyRupee,
@@ -751,7 +811,32 @@ fun AddExpenseDialog(
                     text = "Receipt / Bill (Optional • JPG, PNG, PDF ≤ 5 MB)",
                     style = MaterialTheme.typography.labelLarge.copy(color = MainText)
                 )
-                if (receiptDraft != null) {
+                if (isProcessingReceipt) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = PrimaryIndigoSoft,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = PrimaryIndigo
+                            )
+                            Text(
+                                text = "Reading and compressing receipt...",
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    color = PrimaryIndigo,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            )
+                        }
+                    }
+                } else if (receiptDraft != null) {
                     Surface(
                         shape = RoundedCornerShape(10.dp),
                         color = PrimaryIndigoSoft,
@@ -778,13 +863,14 @@ fun AddExpenseDialog(
                                 )
                             }
                             IconButton(
-                                onClick = { receiptDraft = null },
-                                modifier = Modifier.size(32.dp)
+                                onClick = { if (!isLocked) receiptDraft = null },
+                                enabled = !isLocked
                             ) {
                                 Icon(
                                     imageVector = Icons.Outlined.Close,
                                     contentDescription = "Remove attached receipt",
-                                    tint = SecondaryText
+                                    tint = SecondaryText,
+                                    modifier = Modifier.size(20.dp)
                                 )
                             }
                         }
@@ -797,6 +883,7 @@ fun AddExpenseDialog(
                         SecondaryButton(
                             text = "Photo",
                             icon = Icons.Outlined.Image,
+                            enabled = !isLocked,
                             onClick = {
                                 photoPicker.launch(
                                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
@@ -808,6 +895,7 @@ fun AddExpenseDialog(
                         SecondaryButton(
                             text = "PDF / File",
                             icon = Icons.Outlined.AttachFile,
+                            enabled = !isLocked,
                             onClick = {
                                 docPicker.launch(arrayOf("image/jpeg", "image/png", "application/pdf"))
                             },
@@ -825,7 +913,7 @@ fun AddExpenseDialog(
                     ExpenseCategory.entries.forEach { category ->
                         FilterChip(
                             selected = selectedCategory == category,
-                            onClick = { selectedCategory = category },
+                            onClick = { selectedCategoryName = category.name },
                             label = { Text(category.label) },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = PrimaryIndigoSoft,
@@ -860,24 +948,24 @@ fun AddExpenseDialog(
                     )
                     members.forEach { member ->
                         val checked = member.userId in selectedSplitIds
+                        val toggle: (Boolean) -> Unit = { isChecked ->
+                            val updated = selectedSplitIds.toMutableList()
+                            if (isChecked && member.userId !in updated) {
+                                updated.add(member.userId)
+                            } else if (!isChecked) {
+                                updated.remove(member.userId)
+                            }
+                            selectedSplitCsv = updated.joinToString(",")
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable {
-                                    if (checked) selectedSplitIds.remove(member.userId)
-                                    else selectedSplitIds.add(member.userId)
-                                },
+                                .clickable { toggle(!checked) },
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Checkbox(
                                 checked = checked,
-                                onCheckedChange = { isChecked ->
-                                    if (isChecked && member.userId !in selectedSplitIds) {
-                                        selectedSplitIds.add(member.userId)
-                                    } else if (!isChecked) {
-                                        selectedSplitIds.remove(member.userId)
-                                    }
-                                },
+                                onCheckedChange = toggle,
                                 colors = CheckboxDefaults.colors(checkedColor = PrimaryIndigo)
                             )
                             Text(
@@ -910,20 +998,33 @@ fun AddExpenseDialog(
             PrimaryButton(
                 text = "Submit",
                 isLoading = isSubmitting,
+                enabled = !isLocked,
                 onClick = {
-                    val splitList = if (members.isEmpty()) listOf(selectedPayerId.ifBlank { "self" }) else selectedSplitIds.toList()
+                    val splitList = if (members.isEmpty()) listOf(selectedPayerId.ifBlank { "self" }) else selectedSplitIds
                     when {
                         description.isBlank() -> errorText = "Enter an expense description."
                         !ValidationUtils.isValidAmount(amountText) -> errorText = "Enter a valid ₹ amount greater than 0."
                         splitList.isEmpty() -> errorText = "Select at least one member to split this expense."
-                        else -> onSubmit(description, amountText.toDouble(), selectedCategory, selectedPayerId, splitList, receiptDraft)
+                        else -> {
+                            errorText = null
+                            onSubmit(
+                                description,
+                                amountText.toDouble(),
+                                selectedCategory,
+                                selectedPayerId,
+                                splitList,
+                                receiptDraft,
+                                onDismiss,
+                                { err -> errorText = err }
+                            )
+                        }
                     }
                 },
                 testTag = "submit_expense_button"
             )
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(onClick = onDismiss, enabled = !isLocked) {
                 Text("Cancel", color = SecondaryText)
             }
         }
@@ -933,12 +1034,18 @@ fun AddExpenseDialog(
 @Composable
 private fun RejectExpenseDialog(
     expense: Expense,
+    isSubmitting: Boolean,
     onDismiss: () -> Unit,
-    onConfirmReject: (String) -> Unit
+    onConfirmReject: (String, () -> Unit, (String) -> Unit) -> Unit
 ) {
-    var reason by remember { mutableStateOf("") }
+    var reason by rememberSaveable(expense.id) { mutableStateOf("") }
+    var errorText by rememberSaveable(expense.id) { mutableStateOf<String?>(null) }
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isSubmitting) onDismiss() },
+        properties = DialogProperties(
+            dismissOnBackPress = !isSubmitting,
+            dismissOnClickOutside = !isSubmitting
+        ),
         containerColor = CardBackground,
         title = {
             Text(
@@ -948,13 +1055,16 @@ private fun RejectExpenseDialog(
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (errorText != null) {
+                    ErrorBanner(message = errorText!!, onDismiss = { errorText = null })
+                }
                 Text(
                     text = "Reject \"${expense.description}\" (${Formatters.formatCurrency(expense.amount, expense.currency)})?",
                     style = MaterialTheme.typography.bodyMedium.copy(color = SecondaryText)
                 )
                 TravelTextField(
                     value = reason,
-                    onValueChange = { reason = it },
+                    onValueChange = { reason = it; errorText = null },
                     label = "Rejection reason",
                     placeholder = "Duplicate receipt or wrong amount",
                     singleLine = false,
@@ -966,12 +1076,21 @@ private fun RejectExpenseDialog(
         confirmButton = {
             PrimaryButton(
                 text = "Confirm Reject",
-                onClick = { onConfirmReject(reason) },
+                isLoading = isSubmitting,
+                enabled = !isSubmitting,
+                onClick = {
+                    errorText = null
+                    onConfirmReject(
+                        reason,
+                        onDismiss,
+                        { err -> errorText = err }
+                    )
+                },
                 testTag = "confirm_reject_button"
             )
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(onClick = onDismiss, enabled = !isSubmitting) {
                 Text("Cancel", color = SecondaryText)
             }
         }

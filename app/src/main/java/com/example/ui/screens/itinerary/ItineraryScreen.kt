@@ -60,6 +60,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,6 +72,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import com.example.data.models.GroupRole
 import com.example.data.models.ItineraryDay
 import com.example.data.models.ItineraryItem
@@ -215,8 +217,8 @@ fun GroupItinerarySection(
     onRefreshWeather: () -> Unit,
     onSearchPlaces: (String, (Result<List<GeocodedLocation>>) -> Unit) -> Unit,
     onSaveDestination: (GeocodedLocation) -> Unit = {},
-    onAddItem: (Int, String, String, String, String, Int, ItineraryItemType, Double?, Double?) -> Unit,
-    onUpdateItem: (String, UpdateItineraryItemRequest) -> Unit,
+    onAddItem: (Int, String, String, String, String, Int, ItineraryItemType, Double?, Double?, () -> Unit, (String) -> Unit) -> Unit,
+    onUpdateItem: (String, UpdateItineraryItemRequest, () -> Unit, (String) -> Unit) -> Unit,
     onUpdateStatus: (ItineraryItem, ItineraryItemStatus) -> Unit,
     onReorderItem: (Int, Int, Int) -> Unit,
     onImportFromPdf: () -> Unit = {}
@@ -227,13 +229,14 @@ fun GroupItinerarySection(
         val nums = days.map { it.dayNumber }.distinct().sorted()
         if (nums.isEmpty()) listOf(1) else nums
     }
-    var selectedDay by remember(availableDayNumbers) {
+    var selectedDay by rememberSaveable(availableDayNumbers.firstOrNull() ?: 1) {
         mutableIntStateOf(availableDayNumbers.first())
     }
-    var showAddDialog by remember { mutableStateOf(false) }
-    var addDialogPresetType by remember { mutableStateOf(ItineraryItemType.PLACE) }
-    var editingItem by remember { mutableStateOf<ItineraryItem?>(null) }
-    var showDestinationPicker by remember { mutableStateOf(false) }
+    var showAddDialog by rememberSaveable { mutableStateOf(false) }
+    var addDialogPresetTypeName by rememberSaveable { mutableStateOf(ItineraryItemType.PLACE.name) }
+    val addDialogPresetType = ItineraryItemType.entries.firstOrNull { it.name == addDialogPresetTypeName } ?: ItineraryItemType.PLACE
+    var editingItemId by rememberSaveable { mutableStateOf<String?>(null) }
+    var showDestinationPicker by rememberSaveable { mutableStateOf(false) }
 
     val activeDay = days.firstOrNull { it.dayNumber == selectedDay }
     val itemsForDay = activeDay?.items ?: emptyList()
@@ -300,7 +303,7 @@ fun GroupItinerarySection(
                     selected = false,
                     onClick = {
                         selectedDay = nextDay
-                        addDialogPresetType = ItineraryItemType.PLACE
+                        addDialogPresetTypeName = ItineraryItemType.PLACE.name
                         showAddDialog = true
                     },
                     label = { Text("+ Day $nextDay") },
@@ -321,7 +324,7 @@ fun GroupItinerarySection(
                     text = "Add Place",
                     icon = Icons.Outlined.Add,
                     onClick = {
-                        addDialogPresetType = ItineraryItemType.PLACE
+                        addDialogPresetTypeName = ItineraryItemType.PLACE.name
                         showAddDialog = true
                     },
                     modifier = Modifier.weight(1f),
@@ -331,7 +334,7 @@ fun GroupItinerarySection(
                     text = "Add Meal",
                     icon = Icons.Outlined.Restaurant,
                     onClick = {
-                        addDialogPresetType = ItineraryItemType.LUNCH
+                        addDialogPresetTypeName = ItineraryItemType.LUNCH.name
                         showAddDialog = true
                     },
                     modifier = Modifier.weight(1f),
@@ -359,7 +362,7 @@ fun GroupItinerarySection(
                 primaryActionLabel = if (canManage) "Add First Stop" else null,
                 onPrimaryAction = if (canManage) {
                     {
-                        addDialogPresetType = ItineraryItemType.PLACE
+                        addDialogPresetTypeName = ItineraryItemType.PLACE.name
                         showAddDialog = true
                     }
                 } else null
@@ -375,7 +378,7 @@ fun GroupItinerarySection(
                     onMarkCompleted = { onUpdateStatus(item, ItineraryItemStatus.COMPLETED) },
                     onMarkSkipped = { onUpdateStatus(item, ItineraryItemStatus.SKIPPED) },
                     onMarkPlanned = { onUpdateStatus(item, ItineraryItemStatus.PLANNED) },
-                    onEdit = { editingItem = item },
+                    onEdit = { editingItemId = item.id },
                     onMoveUp = { onReorderItem(selectedDay, index, -1) },
                     onMoveDown = { onReorderItem(selectedDay, index, 1) }
                 )
@@ -393,14 +396,16 @@ fun GroupItinerarySection(
             biasLongitude = destinationLongitude,
             onSearchPlaces = onSearchPlaces,
             onDismiss = { showAddDialog = false },
-            onSaveNew = { title, desc, loc, time, duration, type, lat, lon ->
-                onAddItem(selectedDay, title, desc, loc, time, duration, type, lat, lon)
-                showAddDialog = false
+            onSaveNew = { title, desc, loc, time, duration, type, lat, lon, onSuccess, onError ->
+                onAddItem(selectedDay, title, desc, loc, time, duration, type, lat, lon, onSuccess, onError)
             },
-            onSaveEdit = { _, _ -> }
+            onSaveEdit = { _, _, _, _ -> }
         )
     }
 
+    val editingItem = remember(editingItemId, days) {
+        editingItemId?.let { id -> days.flatMap { it.items }.firstOrNull { it.id == id } }
+    }
     editingItem?.let { item ->
         ItineraryItemEditorDialog(
             dayNumber = item.dayNumber,
@@ -410,11 +415,10 @@ fun GroupItinerarySection(
             biasLatitude = destinationLatitude,
             biasLongitude = destinationLongitude,
             onSearchPlaces = onSearchPlaces,
-            onDismiss = { editingItem = null },
-            onSaveNew = { _, _, _, _, _, _, _, _ -> },
-            onSaveEdit = { id, req ->
-                onUpdateItem(id, req)
-                editingItem = null
+            onDismiss = { editingItemId = null },
+            onSaveNew = { _, _, _, _, _, _, _, _, _, _ -> },
+            onSaveEdit = { id, req, onSuccess, onError ->
+                onUpdateItem(id, req, onSuccess, onError)
             }
         )
     }
@@ -883,23 +887,29 @@ private fun ItineraryItemEditorDialog(
     biasLongitude: Double?,
     onSearchPlaces: (String, (Result<List<GeocodedLocation>>) -> Unit) -> Unit,
     onDismiss: () -> Unit,
-    onSaveNew: (String, String, String, String, Int, ItineraryItemType, Double?, Double?) -> Unit,
-    onSaveEdit: (String, UpdateItineraryItemRequest) -> Unit
+    onSaveNew: (String, String, String, String, Int, ItineraryItemType, Double?, Double?, () -> Unit, (String) -> Unit) -> Unit,
+    onSaveEdit: (String, UpdateItineraryItemRequest, () -> Unit, (String) -> Unit) -> Unit
 ) {
-    var selectedType by remember { mutableStateOf(existingItem?.parsedType ?: initialType) }
-    var title by remember { mutableStateOf(existingItem?.title ?: if (initialType.isMeal()) initialType.label else "") }
-    var location by remember { mutableStateOf(existingItem?.location ?: "") }
-    var startTime by remember { mutableStateOf(existingItem?.startTime ?: "") }
-    var durationText by remember { mutableStateOf((existingItem?.durationMinutes ?: 60).toString()) }
-    var description by remember { mutableStateOf(existingItem?.description ?: "") }
-    var latText by remember { mutableStateOf(existingItem?.latitude?.toString().orEmpty()) }
-    var lonText by remember { mutableStateOf(existingItem?.longitude?.toString().orEmpty()) }
-    var lookupInfo by remember { mutableStateOf<String?>(null) }
-    var showPlacePicker by remember { mutableStateOf(false) }
-    var errorText by remember { mutableStateOf<String?>(null) }
+    val formKey = existingItem?.id ?: "new_${dayNumber}_${initialType.name}"
+    var selectedTypeName by rememberSaveable(formKey) { mutableStateOf((existingItem?.parsedType ?: initialType).name) }
+    val selectedType = ItineraryItemType.entries.firstOrNull { it.name == selectedTypeName } ?: initialType
+    var title by rememberSaveable(formKey) { mutableStateOf(existingItem?.title ?: if (initialType.isMeal()) initialType.label else "") }
+    var location by rememberSaveable(formKey) { mutableStateOf(existingItem?.location ?: "") }
+    var startTime by rememberSaveable(formKey) { mutableStateOf(existingItem?.startTime ?: "") }
+    var durationText by rememberSaveable(formKey) { mutableStateOf((existingItem?.durationMinutes ?: 60).toString()) }
+    var description by rememberSaveable(formKey) { mutableStateOf(existingItem?.description ?: "") }
+    var latText by rememberSaveable(formKey) { mutableStateOf(existingItem?.latitude?.toString().orEmpty()) }
+    var lonText by rememberSaveable(formKey) { mutableStateOf(existingItem?.longitude?.toString().orEmpty()) }
+    var lookupInfo by rememberSaveable(formKey) { mutableStateOf<String?>(null) }
+    var showPlacePicker by rememberSaveable(formKey) { mutableStateOf(false) }
+    var errorText by rememberSaveable(formKey) { mutableStateOf<String?>(null) }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isSubmitting) onDismiss() },
+        properties = DialogProperties(
+            dismissOnBackPress = !isSubmitting,
+            dismissOnClickOutside = !isSubmitting
+        ),
         containerColor = CardBackground,
         title = {
             Text(
@@ -912,7 +922,7 @@ private fun ItineraryItemEditorDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                if (errorText != null) ErrorBanner(message = errorText!!)
+                if (errorText != null) ErrorBanner(message = errorText!!, onDismiss = { errorText = null })
 
                 Text("Entry Type", style = MaterialTheme.typography.labelLarge.copy(color = MainText))
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -920,7 +930,7 @@ private fun ItineraryItemEditorDialog(
                         FilterChip(
                             selected = selectedType == type,
                             onClick = {
-                                selectedType = type
+                                selectedTypeName = type.name
                                 if (existingItem == null && (title.isBlank() || ItineraryItemType.entries.any { it.label == title })) {
                                     title = if (type.isMeal()) type.label else ""
                                 }
@@ -936,7 +946,7 @@ private fun ItineraryItemEditorDialog(
 
                 TravelTextField(
                     value = title,
-                    onValueChange = { title = it },
+                    onValueChange = { title = it; errorText = null },
                     label = if (selectedType.isMeal()) "Meal Title" else "Place Name",
                     placeholder = if (selectedType.isMeal()) "Breakfast / Tiffin near station" else "Amber Fort, Jaipur",
                     testTag = "itinerary_title_input"
@@ -1011,6 +1021,7 @@ private fun ItineraryItemEditorDialog(
             PrimaryButton(
                 text = if (existingItem == null) "Add Entry" else "Save Changes",
                 isLoading = isSubmitting,
+                enabled = !isSubmitting,
                 onClick = {
                     val minutes = durationText.toIntOrNull() ?: 60
                     val lat = latText.trim().toDoubleOrNull()
@@ -1020,28 +1031,47 @@ private fun ItineraryItemEditorDialog(
                     when {
                         title.isBlank() -> errorText = "Enter a title for this itinerary entry."
                         hasPartialCoords -> errorText = "Enter valid latitude (-90..90) and longitude (-180..180), or leave both blank."
-                        existingItem == null -> onSaveNew(title, description, location, startTime, minutes, selectedType, lat, lon)
-                        else -> onSaveEdit(
-                            existingItem.id,
-                            UpdateItineraryItemRequest(
-                                title = title.trim(),
-                                description = description.trim(),
-                                location = location.trim(),
-                                startTime = startTime.trim(),
-                                durationMinutes = minutes,
-                                type = selectedType.apiValue,
-                                latitude = lat,
-                                longitude = lon,
-                                clearCoordinates = lat == null && lon == null && existingItem.hasCoordinates
+                        existingItem == null -> {
+                            errorText = null
+                            onSaveNew(
+                                title,
+                                description,
+                                location,
+                                startTime,
+                                minutes,
+                                selectedType,
+                                lat,
+                                lon,
+                                onDismiss,
+                                { err -> errorText = err }
                             )
-                        )
+                        }
+                        else -> {
+                            errorText = null
+                            onSaveEdit(
+                                existingItem.id,
+                                UpdateItineraryItemRequest(
+                                    title = title.trim(),
+                                    description = description.trim(),
+                                    location = location.trim(),
+                                    startTime = startTime.trim(),
+                                    durationMinutes = minutes,
+                                    type = selectedType.apiValue,
+                                    latitude = lat,
+                                    longitude = lon,
+                                    clearCoordinates = lat == null && lon == null && existingItem.hasCoordinates
+                                ),
+                                onDismiss,
+                                { err -> errorText = err }
+                            )
+                        }
                     }
                 },
                 testTag = "itinerary_save_button"
             )
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(onClick = onDismiss, enabled = !isSubmitting) {
                 Text("Cancel", color = SecondaryText)
             }
         }

@@ -2,6 +2,7 @@ package com.example.viewmodel
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.firebase.FirestoreWriteHelper
 import com.example.data.firebase.OperationType
 import com.example.data.firebase.TravelDataRepository
 import com.example.data.firebase.handleFirestoreError
@@ -112,6 +113,19 @@ class ProfileViewModel(
         preferencesManager.notificationPreferencesFlow
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), NotificationPreferences())
 
+    init {
+        viewModelScope.launch {
+            FirestoreWriteHelper.syncRejectionEvents.collect { msg ->
+                _uiState.update { it.copy(errorMessage = msg) }
+            }
+        }
+        viewModelScope.launch {
+            FirestoreWriteHelper.queuedOfflineEvents.collect { msg ->
+                _uiState.update { it.copy(successMessage = msg) }
+            }
+        }
+    }
+
     fun updateProfile(name: String, phone: String?, avatarUrl: String?) {
         if (name.trim().length < 2) {
             _uiState.update { it.copy(errorMessage = "Full name must be at least 2 characters.") }
@@ -122,7 +136,13 @@ class ProfileViewModel(
             repository.updateUserProfile(name, phone, avatarUrl)
                 .onSuccess {
                     _uiState.update {
-                        it.copy(isSaving = false, successMessage = "Profile synced to cloud.")
+                        it.copy(
+                            isSaving = false,
+                            successMessage = FirestoreWriteHelper.successMessage(
+                                "Profile synced to cloud.",
+                                FirestoreWriteHelper.isOnline()
+                            )
+                        )
                     }
                 }
                 .onFailure { err ->

@@ -25,6 +25,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -91,15 +92,15 @@ fun EditTripScreen(
         return
     }
 
-    var name by remember(group.id) { mutableStateOf(group.name) }
-    var destination by remember(group.id) { mutableStateOf(group.destination) }
-    var destinationLat by remember(group.id) { mutableStateOf(group.destinationLatitude) }
-    var destinationLon by remember(group.id) { mutableStateOf(group.destinationLongitude) }
-    var startDate by remember(group.id) { mutableStateOf(group.startDate) }
-    var endDate by remember(group.id) { mutableStateOf(group.endDate) }
-    var description by remember(group.id) { mutableStateOf(group.description) }
-    var showPlacePicker by remember { mutableStateOf(false) }
-    var validationError by remember { mutableStateOf<String?>(null) }
+    var name by rememberSaveable(group.id) { mutableStateOf(group.name) }
+    var destination by rememberSaveable(group.id) { mutableStateOf(group.destination) }
+    var destinationLat by rememberSaveable(group.id) { mutableStateOf(group.destinationLatitude) }
+    var destinationLon by rememberSaveable(group.id) { mutableStateOf(group.destinationLongitude) }
+    var startDate by rememberSaveable(group.id) { mutableStateOf(group.startDate) }
+    var endDate by rememberSaveable(group.id) { mutableStateOf(group.endDate) }
+    var description by rememberSaveable(group.id) { mutableStateOf(group.description) }
+    var showPlacePicker by rememberSaveable(group.id) { mutableStateOf(false) }
+    var validationError by rememberSaveable(group.id) { mutableStateOf<String?>(null) }
 
     val dateOrderInvalid = Formatters.isEndDateBeforeStartDate(startDate, endDate)
 

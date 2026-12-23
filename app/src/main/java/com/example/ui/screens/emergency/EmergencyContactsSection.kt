@@ -41,6 +41,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -50,9 +51,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import com.example.data.models.EmergencyContact
 import com.example.ui.components.BadgeTone
 import com.example.ui.components.EmptyStateCard
+import com.example.ui.components.ErrorBanner
 import com.example.ui.components.PrimaryButton
 import com.example.ui.components.StatusPill
 import com.example.ui.components.TravelCard
@@ -70,15 +73,15 @@ import com.example.viewmodel.GroupDetailUiState
 @Composable
 fun EmergencyContactsSection(
     uiState: GroupDetailUiState,
-    onAddContact: (String, String, String, String, Boolean) -> Unit,
-    onUpdateContact: (String, String, String, String, String, Boolean) -> Unit,
+    onAddContact: (String, String, String, String, Boolean, () -> Unit, (String) -> Unit) -> Unit,
+    onUpdateContact: (String, String, String, String, String, Boolean, () -> Unit, (String) -> Unit) -> Unit,
     onDeleteContact: (String) -> Unit
 ) {
     val context = LocalContext.current
     val canManage = uiState.currentUserRole.canManageEmergencyContacts()
-    var showCreateDialog by remember { mutableStateOf(false) }
-    var editingContact by remember { mutableStateOf<EmergencyContact?>(null) }
-    var deletingContact by remember { mutableStateOf<EmergencyContact?>(null) }
+    var showCreateDialog by rememberSaveable { mutableStateOf(false) }
+    var editingContactId by rememberSaveable { mutableStateOf<String?>(null) }
+    var deletingContactId by rememberSaveable { mutableStateOf<String?>(null) }
 
     LazyColumn(
         modifier = Modifier
@@ -226,10 +229,10 @@ fun EmergencyContactsSection(
                             testTag = "call_emergency_contact_${contact.id}"
                         )
                         if (canManage) {
-                            IconButton(onClick = { editingContact = contact }) {
+                            IconButton(onClick = { editingContactId = contact.id }) {
                                 Icon(Icons.Outlined.Edit, contentDescription = "Edit contact", tint = PrimaryIndigo)
                             }
-                            IconButton(onClick = { deletingContact = contact }) {
+                            IconButton(onClick = { deletingContactId = contact.id }) {
                                 Icon(Icons.Outlined.DeleteOutline, contentDescription = "Delete contact", tint = DangerRed)
                             }
                         }
@@ -244,28 +247,34 @@ fun EmergencyContactsSection(
     if (showCreateDialog) {
         EmergencyContactEditorDialog(
             initial = null,
+            isSubmitting = uiState.isBusy,
             onDismiss = { showCreateDialog = false },
-            onSave = { name, rel, phone, desc, primary ->
-                onAddContact(name, rel, phone, desc, primary)
-                showCreateDialog = false
+            onSave = { name, rel, phone, desc, primary, onSuccess, onError ->
+                onAddContact(name, rel, phone, desc, primary, onSuccess, onError)
             }
         )
     }
 
+    val editingContact = remember(editingContactId, uiState.emergencyContacts) {
+        editingContactId?.let { id -> uiState.emergencyContacts.firstOrNull { it.id == id } }
+    }
     editingContact?.let { existing ->
         EmergencyContactEditorDialog(
             initial = existing,
-            onDismiss = { editingContact = null },
-            onSave = { name, rel, phone, desc, primary ->
-                onUpdateContact(existing.id, name, rel, phone, desc, primary)
-                editingContact = null
+            isSubmitting = uiState.isBusy,
+            onDismiss = { editingContactId = null },
+            onSave = { name, rel, phone, desc, primary, onSuccess, onError ->
+                onUpdateContact(existing.id, name, rel, phone, desc, primary, onSuccess, onError)
             }
         )
     }
 
+    val deletingContact = remember(deletingContactId, uiState.emergencyContacts) {
+        deletingContactId?.let { id -> uiState.emergencyContacts.firstOrNull { it.id == id } }
+    }
     deletingContact?.let { target ->
         AlertDialog(
-            onDismissRequest = { deletingContact = null },
+            onDismissRequest = { deletingContactId = null },
             containerColor = CardBackground,
             title = { Text("Remove Emergency Contact?", color = MainText, fontWeight = FontWeight.Bold) },
             text = { Text("Delete \"${target.name}\" from group emergency contacts?", color = SecondaryText) },
@@ -273,12 +282,12 @@ fun EmergencyContactsSection(
                 TextButton(
                     onClick = {
                         onDeleteContact(target.id)
-                        deletingContact = null
+                        deletingContactId = null
                     }
                 ) { Text("Remove", color = DangerRed, fontWeight = FontWeight.Bold) }
             },
             dismissButton = {
-                TextButton(onClick = { deletingContact = null }) { Text("Cancel", color = SecondaryText) }
+                TextButton(onClick = { deletingContactId = null }) { Text("Cancel", color = SecondaryText) }
             }
         )
     }
@@ -287,17 +296,24 @@ fun EmergencyContactsSection(
 @Composable
 private fun EmergencyContactEditorDialog(
     initial: EmergencyContact?,
+    isSubmitting: Boolean,
     onDismiss: () -> Unit,
-    onSave: (String, String, String, String, Boolean) -> Unit
+    onSave: (String, String, String, String, Boolean, () -> Unit, (String) -> Unit) -> Unit
 ) {
-    var name by remember { mutableStateOf(initial?.name.orEmpty()) }
-    var relationship by remember { mutableStateOf(initial?.relationship.orEmpty()) }
-    var phone by remember { mutableStateOf(initial?.phoneNumber.orEmpty()) }
-    var description by remember { mutableStateOf(initial?.description.orEmpty()) }
-    var isPrimary by remember { mutableStateOf(initial?.isPrimary ?: false) }
+    val key = initial?.id ?: "new"
+    var name by rememberSaveable(key) { mutableStateOf(initial?.name.orEmpty()) }
+    var relationship by rememberSaveable(key) { mutableStateOf(initial?.relationship.orEmpty()) }
+    var phone by rememberSaveable(key) { mutableStateOf(initial?.phoneNumber.orEmpty()) }
+    var description by rememberSaveable(key) { mutableStateOf(initial?.description.orEmpty()) }
+    var isPrimary by rememberSaveable(key) { mutableStateOf(initial?.isPrimary ?: false) }
+    var errorText by rememberSaveable(key) { mutableStateOf<String?>(null) }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isSubmitting) onDismiss() },
+        properties = DialogProperties(
+            dismissOnBackPress = !isSubmitting,
+            dismissOnClickOutside = !isSubmitting
+        ),
         containerColor = CardBackground,
         title = {
             Text(
@@ -307,9 +323,12 @@ private fun EmergencyContactEditorDialog(
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (errorText != null) {
+                    ErrorBanner(message = errorText!!, onDismiss = { errorText = null })
+                }
                 TravelTextField(
                     value = name,
-                    onValueChange = { name = it },
+                    onValueChange = { name = it; errorText = null },
                     label = "Contact Name",
                     placeholder = "e.g., Local Police / Hotel Front Desk",
                     testTag = "emergency_name_input"
@@ -322,7 +341,7 @@ private fun EmergencyContactEditorDialog(
                 )
                 TravelTextField(
                     value = phone,
-                    onValueChange = { phone = it },
+                    onValueChange = { phone = it; errorText = null },
                     label = "Phone Number",
                     placeholder = "e.g., 112 or +91 98765 43210",
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
@@ -356,13 +375,25 @@ private fun EmergencyContactEditorDialog(
         confirmButton = {
             PrimaryButton(
                 text = if (initial == null) "Add Contact" else "Save",
-                enabled = name.isNotBlank() && phone.trim().length >= 3,
-                onClick = { onSave(name, relationship, phone, description, isPrimary) },
+                isLoading = isSubmitting,
+                enabled = !isSubmitting && name.isNotBlank() && phone.trim().length >= 3,
+                onClick = {
+                    errorText = null
+                    onSave(
+                        name,
+                        relationship,
+                        phone,
+                        description,
+                        isPrimary,
+                        onDismiss,
+                        { err -> errorText = err }
+                    )
+                },
                 testTag = "save_emergency_contact_button"
             )
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel", color = SecondaryText) }
+            TextButton(onClick = onDismiss, enabled = !isSubmitting) { Text("Cancel", color = SecondaryText) }
         }
     )
 }

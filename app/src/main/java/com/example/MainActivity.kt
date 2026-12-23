@@ -22,6 +22,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.data.firebase.FirebaseTravelRepository
+import com.example.data.firebase.FirestoreWriteHelper
 import com.example.data.local.PreferencesManager
 import com.example.data.remote.WeatherService
 import com.example.ui.navigation.TravelPlannerAuthenticatedApp
@@ -48,7 +49,7 @@ import kotlinx.coroutines.launch
  * survive screen rotation, while being completely cleared on sign-out so signing
  * back in to the same UID never shows stale state.
  */
-private class SessionViewModelStore : ViewModel() {
+internal class SessionViewModelStore : ViewModel() {
     private var currentUid: String? = null
     private var store: ViewModelStore = ViewModelStore()
     var sessionEpoch: Int = 0
@@ -98,7 +99,13 @@ class MainActivity : ComponentActivity() {
                 val context = LocalContext.current
                 val appContext = context.applicationContext
                 val scope = rememberCoroutineScope()
-                val sessionHolder: SessionViewModelStore = viewModel()
+                val sessionHolder: SessionViewModelStore = viewModel(
+                    factory = remember {
+                        viewModelFactory {
+                            initializer { SessionViewModelStore() }
+                        }
+                    }
+                )
 
                 val authStateFlow = remember { Firebase.auth.authStateFlow() }
                 val currentUser by authStateFlow.collectAsStateWithLifecycle(
@@ -147,6 +154,9 @@ class MainActivity : ComponentActivity() {
                             }
                             val networkMonitor = remember(appContext) {
                                 NetworkMonitor(appContext)
+                            }
+                            SideEffect {
+                                FirestoreWriteHelper.isOnlineProvider = { networkMonitor.isOnline.value }
                             }
                             val weatherService = remember(appContext) { WeatherService(appContext) }
 

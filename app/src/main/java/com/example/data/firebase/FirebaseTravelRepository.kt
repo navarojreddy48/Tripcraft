@@ -57,6 +57,8 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onCompletion
+import com.example.data.firebase.FirestoreWriteHelper.awaitWriteOrQueue
+import com.example.data.firebase.FirestoreWriteHelper.getOfflineSafe
 import kotlinx.coroutines.tasks.await
 import java.util.concurrent.ConcurrentHashMap
 
@@ -106,8 +108,20 @@ class FirebaseTravelRepository(
     }
 
     private suspend fun getDocumentServerFirst(ref: DocumentReference): DocumentSnapshot {
+        if (!FirestoreWriteHelper.isOnline()) {
+            return ref.get(Source.CACHE).await()
+        }
         return runCatching { ref.get(Source.SERVER).await() }
-            .getOrElse { ref.get().await() }
+            .getOrElse { ref.get(Source.CACHE).await() }
+    }
+
+    private suspend fun getQueryOfflineSafe(query: com.google.firebase.firestore.Query): com.google.firebase.firestore.QuerySnapshot {
+        return if (FirestoreWriteHelper.isOnline()) {
+            runCatching { query.get().await() }
+                .getOrElse { query.get(Source.CACHE).await() }
+        } else {
+            query.get(Source.CACHE).await()
+        }
     }
 
     override fun currentUserId(): String? = auth.currentUser?.uid
@@ -134,8 +148,8 @@ class FirebaseTravelRepository(
         val path = "users/$uid"
         return try {
             val docRef = db.collection("users").document(uid)
-            val snap = docRef.get().await()
-            if (snap.exists()) {
+            val snap = docRef.getOfflineSafe()
+            if (snap != null && snap.exists()) {
                 val existing = FirestoreDocumentMappers.toUserProfile(snap)
                     ?: UserProfile(id = uid, name = currentDisplayName(), email = currentEmail())
                 Result.success(existing)
@@ -148,7 +162,7 @@ class FirebaseTravelRepository(
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 ).filterValues { it != null }
-                docRef.set(payload).await()
+                docRef.set(payload).awaitWriteOrQueue(OperationType.CREATE, path, notifyQueuedEvent = false)
                 // Create a welcome notification for the new traveler
                 createSelfNotification(
                     type = "general",
@@ -200,7 +214,7 @@ class FirebaseTravelRepository(
             val cleanPhone = phone?.trim()?.take(32)?.takeIf { it.isNotBlank() }
             val cleanAvatar = avatarUrl?.trim()?.take(1024)?.takeIf { it.isNotBlank() }
             val docRef = db.collection("users").document(uid)
-            val existing = runCatching { docRef.get().await() }.getOrNull()
+            val existing = docRef.getOfflineSafe()
             if (existing == null || !existing.exists()) {
                 val createPayload = mutableMapOf<String, Any?>(
                     "userId" to uid,
@@ -211,7 +225,7 @@ class FirebaseTravelRepository(
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 ).filterValues { it != null }
-                docRef.set(createPayload).await()
+                docRef.set(createPayload).awaitWriteOrQueue(OperationType.CREATE, path, notifyQueuedEvent = true)
             } else {
                 val updates = mutableMapOf<String, Any?>(
                     "name" to trimmedName,
@@ -220,7 +234,7 @@ class FirebaseTravelRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
                 if (cleanAvatar != null) updates["avatarUrl"] = cleanAvatar
-                docRef.update(updates.filterValues { it != null }).await()
+                docRef.update(updates.filterValues { it != null }).awaitWriteOrQueue(OperationType.UPDATE, path, notifyQueuedEvent = true)
             }
 
             Result.success(
@@ -261,7 +275,7 @@ class FirebaseTravelRepository(
             db.collection("users").document(uid)
                 .collection("notifications").document(notificationId)
                 .update(mapOf("read" to true, "updatedAt" to FieldValue.serverTimestamp()))
-                .await()
+                .awaitWriteOrQueue(OperationType.UPDATE, path, notifyQueuedEvent = false)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -275,17 +289,17 @@ class FirebaseTravelRepository(
             ?: return Result.failure(IllegalStateException("Not authenticated."))
         val path = "users/$uid/notifications"
         return try {
-            val unread = db.collection("users").document(uid)
-                .collection("notifications")
-                .whereEqualTo("read", false)
-                .get()
-                .await()
+            val unread = getQueryOfflineSafe(
+                db.collection("users").document(uid)
+                    .collection("notifications")
+                    .whereEqualTo("read", false)
+            )
             if (!unread.isEmpty) {
                 val batch = db.batch()
                 unread.documents.forEach { doc ->
                     batch.update(doc.reference, mapOf("read" to true, "updatedAt" to FieldValue.serverTimestamp()))
                 }
-                batch.commit().await()
+                batch.commit().awaitWriteOrQueue(OperationType.UPDATE, path, notifyQueuedEvent = false)
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -312,7 +326,12 @@ class FirebaseTravelRepository(
             "updatedAt" to FieldValue.serverTimestamp()
         ).filterValues { it != null }
         runCatching {
-            db.collection("users").document(uid).collection("notifications").add(payload).await()
+            val notifRef = db.collection("users").document(uid).collection("notifications").document()
+            notifRef.set(payload).awaitWriteOrQueue(
+                OperationType.CREATE,
+                "users/$uid/notifications/${notifRef.id}",
+                notifyQueuedEvent = false
+            )
         }
     }
 
@@ -340,7 +359,12 @@ class FirebaseTravelRepository(
         ).filterValues { it != null }
         targets.forEach { recipientUid ->
             runCatching {
-                db.collection("users").document(recipientUid).collection("notifications").add(payload).await()
+                val notifRef = db.collection("users").document(recipientUid).collection("notifications").document()
+                notifRef.set(payload).awaitWriteOrQueue(
+                    OperationType.CREATE,
+                    "users/$recipientUid/notifications/${notifRef.id}",
+                    notifyQueuedEvent = false
+                )
             }
         }
     }
@@ -392,6 +416,7 @@ class FirebaseTravelRepository(
     }
 
     override suspend fun createGroup(request: CreateGroupRequest): Result<TravelGroup> {
+        FirestoreWriteHelper.requireOnline()?.let { return Result.failure(it.exceptionOrNull()!!) }
         val path = "groups"
         return try {
             val uid = requireUid()
@@ -501,7 +526,8 @@ class FirebaseTravelRepository(
         return try {
             val uid = requireUid()
             val groupRef = db.collection("groups").document(groupId)
-            val snap = groupRef.get().await()
+            val snap = groupRef.getOfflineSafe()
+                ?: return Result.failure(IllegalStateException("Unable to load trip details. Please try again online."))
             if (!snap.exists()) {
                 return Result.failure(IllegalArgumentException("Travel group not found."))
             }
@@ -547,7 +573,7 @@ class FirebaseTravelRepository(
                 updates["destinationLongitude"] = request.destinationLongitude
             }
 
-            groupRef.update(updates).await()
+            groupRef.update(updates).awaitWriteOrQueue(OperationType.UPDATE, path, notifyQueuedEvent = true)
             val groupName = (updates["name"] as? String) ?: snap.getString("name").orEmpty()
             val profile = fetchCurrentUserProfileOrFallback(uid)
             logActivity(groupId, groupName, "group", profile.name, "Updated trip details for \"$groupName\"")
@@ -560,6 +586,7 @@ class FirebaseTravelRepository(
     }
 
     override suspend fun joinGroupByInviteCode(inviteCode: String): Result<TravelGroup> {
+        FirestoreWriteHelper.requireOnline()?.let { return Result.failure(it.exceptionOrNull()!!) }
         val code = inviteCode.trim().uppercase()
         val path = "inviteCodes/$code"
         return try {
@@ -636,8 +663,8 @@ class FirebaseTravelRepository(
             val uid = requireUid()
             val profile = fetchCurrentUserProfileOrFallback(uid)
             val groupRef = db.collection("groups").document(groupId)
-            val groupSnap = groupRef.get().await()
-            val groupName = groupSnap.getString("name").orEmpty()
+            val groupSnap = groupRef.getOfflineSafe()
+            val groupName = groupSnap?.getString("name").orEmpty()
 
             val coAdminUpdate = if (newRole == GroupRole.CO_ADMIN) {
                 FieldValue.arrayUnion(targetUserId)
@@ -649,14 +676,14 @@ class FirebaseTravelRepository(
                     "coAdminUids" to coAdminUpdate,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-            ).await()
+            ).awaitWriteOrQueue(OperationType.UPDATE, "groups/$groupId", notifyQueuedEvent = false)
 
             groupRef.collection("members").document(targetUserId).update(
                 mapOf(
                     "role" to newRole.apiValue,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-            ).await()
+            ).awaitWriteOrQueue(OperationType.UPDATE, path, notifyQueuedEvent = true)
 
             logActivity(groupId, groupName, "group", profile.name, "Updated member role to ${newRole.displayLabel}")
             Result.success(Unit)
@@ -668,6 +695,7 @@ class FirebaseTravelRepository(
     }
 
     override suspend fun resetInviteCode(groupId: String): Result<String> {
+        FirestoreWriteHelper.requireOnline()?.let { return Result.failure(it.exceptionOrNull()!!) }
         val path = "groups/$groupId"
         return try {
             val uid = requireUid()
@@ -713,6 +741,7 @@ class FirebaseTravelRepository(
     }
 
     override suspend fun removeMember(groupId: String, targetUserId: String): Result<Unit> {
+        FirestoreWriteHelper.requireOnline()?.let { return Result.failure(it.exceptionOrNull()!!) }
         val path = "groups/$groupId/members/$targetUserId"
         return try {
             val uid = requireUid()
@@ -766,13 +795,13 @@ class FirebaseTravelRepository(
             val uid = requireUid()
             val profile = fetchCurrentUserProfileOrFallback(uid)
             val groupRef = db.collection("groups").document(groupId)
-            val groupName = groupRef.get().await().getString("name").orEmpty()
+            val groupName = groupRef.getOfflineSafe()?.getString("name").orEmpty()
             groupRef.update(
                 mapOf(
                     "autoApproveExpenses" to enabled,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-            ).await()
+            ).awaitWriteOrQueue(OperationType.UPDATE, path, notifyQueuedEvent = true)
             logActivity(
                 groupId,
                 groupName,
@@ -955,7 +984,7 @@ class FirebaseTravelRepository(
             val groupName = groupSnap.getString("name").orEmpty().take(100)
             val autoApprove = groupSnap.getBoolean("autoApproveExpenses") ?: false
 
-            val membersSnap = groupRef.collection("members").get().await()
+            val membersSnap = getQueryOfflineSafe(groupRef.collection("members"))
             val paidByName = membersSnap.documents
                 .firstOrNull { it.id == request.paidById }
                 ?.getString("name")
@@ -1004,10 +1033,13 @@ class FirebaseTravelRepository(
                 payload["receiptMimeType"] = draft.mimeType
                 payload["receiptSizeBytes"] = draft.sizeBytes
             }
-            expRef.set(payload.filterValues { it != null }).await()
+            expRef.set(payload.filterValues { it != null })
+                .awaitWriteOrQueue(OperationType.CREATE, "$path/${expRef.id}", notifyQueuedEvent = true)
 
             if (status == "approved") {
-                features.evaluateAndDispatchBudgetAlerts(groupId)
+                if (FirestoreWriteHelper.isOnline()) {
+                    features.evaluateAndDispatchBudgetAlerts(groupId)
+                }
             } else {
                 val adminUid = groupSnap.getString("adminUid").orEmpty()
                 val coAdminUids = (groupSnap.get("coAdminUids") as? List<*>).orEmpty()
@@ -1076,8 +1108,10 @@ class FirebaseTravelRepository(
                     "status" to "approved",
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-            ).await()
-            features.evaluateAndDispatchBudgetAlerts(groupId)
+            ).awaitWriteOrQueue(OperationType.UPDATE, path, notifyQueuedEvent = true)
+            if (FirestoreWriteHelper.isOnline()) {
+                features.evaluateAndDispatchBudgetAlerts(groupId)
+            }
             logActivity(groupId, group.name, "expense", profile.name, "Approved a pending expense")
             createNotificationsForUsers(
                 recipientUids = listOf(expense.createdByUid, expense.paidById),
@@ -1101,7 +1135,7 @@ class FirebaseTravelRepository(
             val uid = requireUid()
             val profile = fetchCurrentUserProfileOrFallback(uid)
             val groupRef = db.collection("groups").document(groupId)
-            val groupName = groupRef.get().await().getString("name").orEmpty()
+            val groupName = groupRef.getOfflineSafe()?.getString("name").orEmpty()
             val expenseRef = groupRef.collection("expenses").document(expenseId)
             val expense = FirestoreDocumentMappers.toExpense(getDocumentServerFirst(expenseRef))
             val trimmedReason = reason.trim().take(300)
@@ -1111,7 +1145,7 @@ class FirebaseTravelRepository(
                     "rejectionReason" to trimmedReason,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-            ).await()
+            ).awaitWriteOrQueue(OperationType.UPDATE, path, notifyQueuedEvent = true)
             logActivity(groupId, groupName, "expense", profile.name, "Rejected an expense: $trimmedReason")
             val reasonSuffix = if (trimmedReason.isNotBlank()) " Reason: $trimmedReason" else ""
             createNotificationsForUsers(
@@ -1154,8 +1188,15 @@ class FirebaseTravelRepository(
     override suspend fun deleteExpenseComment(groupId: String, expenseId: String, commentId: String): Result<Unit> =
         features.deleteExpenseComment(groupId, expenseId, commentId)
 
-    override suspend fun saveTripBudget(groupId: String, totalBudget: Double, memberLimits: Map<String, Double>): Result<Unit> =
-        features.saveTripBudget(groupId, totalBudget, memberLimits)
+    override suspend fun getGroupBudgetSnapshot(groupId: String): Result<TripBudget?> =
+        features.getGroupBudgetSnapshot(groupId)
+
+    override suspend fun saveTripBudget(
+        groupId: String,
+        totalBudget: Double,
+        memberLimits: Map<String, Double>,
+        preserveMemberLimits: Boolean
+    ): Result<Unit> = features.saveTripBudget(groupId, totalBudget, memberLimits, preserveMemberLimits)
 
     override suspend fun createAnnouncement(
         groupId: String,
@@ -1238,8 +1279,8 @@ class FirebaseTravelRepository(
             val uid = requireUid()
             val profile = fetchCurrentUserProfileOrFallback(uid)
             val groupRef = db.collection("groups").document(groupId)
-            val groupName = groupRef.get().await().getString("name").orEmpty()
-            val members = groupRef.collection("members").get().await().documents
+            val groupName = groupRef.getOfflineSafe()?.getString("name").orEmpty()
+            val members = getQueryOfflineSafe(groupRef.collection("members")).documents
                 .associate { it.id to (it.getString("name") ?: "Traveler") }
 
             val fromName = members[request.fromUserId] ?: "Traveler"
@@ -1267,7 +1308,7 @@ class FirebaseTravelRepository(
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             ).filterValues { it != null }
-            setRef.set(payload).await()
+            setRef.set(payload).awaitWriteOrQueue(OperationType.CREATE, "$path/${setRef.id}", notifyQueuedEvent = true)
             logActivity(
                 groupId,
                 groupName,
@@ -1316,7 +1357,7 @@ class FirebaseTravelRepository(
             val uid = requireUid()
             val profile = fetchCurrentUserProfileOrFallback(uid)
             val groupRef = db.collection("groups").document(groupId)
-            val groupName = groupRef.get().await().getString("name").orEmpty()
+            val groupName = groupRef.getOfflineSafe()?.getString("name").orEmpty()
             val settlementRef = groupRef.collection("settlements").document(settlementId)
             val settlementSnap = getDocumentServerFirst(settlementRef)
             val recipientUid = settlementSnap.getString("toUserId").orEmpty()
@@ -1333,7 +1374,7 @@ class FirebaseTravelRepository(
                     "confirmedAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-            ).await()
+            ).awaitWriteOrQueue(OperationType.UPDATE, path, notifyQueuedEvent = true)
             logActivity(groupId, groupName, "settlement", profile.name, "Confirmed a pending settlement")
             createNotificationsForUsers(
                 recipientUids = listOf(payerUid),
@@ -1357,7 +1398,7 @@ class FirebaseTravelRepository(
             val uid = requireUid()
             val profile = fetchCurrentUserProfileOrFallback(uid)
             val groupRef = db.collection("groups").document(groupId)
-            val groupName = groupRef.get().await().getString("name").orEmpty()
+            val groupName = groupRef.getOfflineSafe()?.getString("name").orEmpty()
             val settlementRef = groupRef.collection("settlements").document(settlementId)
             val settlementSnap = getDocumentServerFirst(settlementRef)
             val status = settlementSnap.getString("status").orEmpty()
@@ -1368,7 +1409,7 @@ class FirebaseTravelRepository(
             if (creatorUid != uid) {
                 return Result.failure(IllegalStateException("Only the member who recorded this settlement can cancel it."))
             }
-            settlementRef.delete().await()
+            settlementRef.delete().awaitWriteOrQueue(OperationType.DELETE, path, notifyQueuedEvent = true)
             logActivity(groupId, groupName, "settlement", profile.name, "Canceled a pending settlement")
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -1389,12 +1430,10 @@ class FirebaseTravelRepository(
             val uid = requireUid()
             val profile = fetchCurrentUserProfileOrFallback(uid)
             val groupRef = db.collection("groups").document(groupId)
-            val groupName = groupRef.get().await().getString("name").orEmpty()
-            val existingDayCount = groupRef.collection("itinerary")
-                .whereEqualTo("dayNumber", request.dayNumber)
-                .get()
-                .await()
-                .size()
+            val groupName = groupRef.getOfflineSafe()?.getString("name").orEmpty()
+            val existingDayCount = getQueryOfflineSafe(
+                groupRef.collection("itinerary").whereEqualTo("dayNumber", request.dayNumber)
+            ).size()
 
             val itemRef = groupRef.collection("itinerary").document()
             val payload = mutableMapOf<String, Any?>(
@@ -1416,7 +1455,8 @@ class FirebaseTravelRepository(
                 payload["latitude"] = request.latitude
                 payload["longitude"] = request.longitude
             }
-            itemRef.set(payload.filterValues { it != null }).await()
+            itemRef.set(payload.filterValues { it != null })
+                .awaitWriteOrQueue(OperationType.CREATE, "$path/${itemRef.id}", notifyQueuedEvent = true)
             logActivity(groupId, groupName, "itinerary", profile.name, "Added \"${request.title.trim()}\" to Day ${request.dayNumber}")
             Result.success(
                 ItineraryItem(
@@ -1451,7 +1491,7 @@ class FirebaseTravelRepository(
             val uid = requireUid()
             val profile = fetchCurrentUserProfileOrFallback(uid)
             val groupRef = db.collection("groups").document(groupId)
-            val groupName = groupRef.get().await().getString("name").orEmpty()
+            val groupName = groupRef.getOfflineSafe()?.getString("name").orEmpty()
             val updates = mutableMapOf<String, Any?>(
                 "updatedAt" to FieldValue.serverTimestamp()
             )
@@ -1470,7 +1510,8 @@ class FirebaseTravelRepository(
                 updates["longitude"] = request.longitude
             }
 
-            groupRef.collection("itinerary").document(itemId).update(updates).await()
+            groupRef.collection("itinerary").document(itemId).update(updates)
+                .awaitWriteOrQueue(OperationType.UPDATE, path, notifyQueuedEvent = true)
             logActivity(groupId, groupName, "itinerary", profile.name, "Updated an itinerary stop")
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -1496,7 +1537,7 @@ class FirebaseTravelRepository(
                     mapOf("order" to index, "updatedAt" to FieldValue.serverTimestamp())
                 )
             }
-            batch.commit().await()
+            batch.commit().awaitWriteOrQueue(OperationType.UPDATE, path, notifyQueuedEvent = true)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1531,6 +1572,7 @@ class FirebaseTravelRepository(
         replaceExisting: Boolean,
         sourceFileName: String
     ): Result<Int> {
+        FirestoreWriteHelper.requireOnline()?.let { return Result.failure(it.exceptionOrNull()!!) }
         val path = "groups/$groupId/itinerary"
         return try {
             val uid = requireUid()
@@ -1554,13 +1596,7 @@ class FirebaseTravelRepository(
             val existingDocs = itineraryCol.get().await().documents
 
             val nextOrderByDay = mutableMapOf<Int, Int>()
-            if (replaceExisting && existingDocs.isNotEmpty()) {
-                existingDocs.chunked(400).forEach { chunk ->
-                    val batch = db.batch()
-                    chunk.forEach { doc -> batch.delete(doc.reference) }
-                    batch.commit().await()
-                }
-            } else {
+            if (!replaceExisting) {
                 existingDocs.forEach { doc ->
                     val dayNum = (doc.getLong("dayNumber") ?: 1L).toInt()
                     val order = (doc.getLong("order") ?: 0L).toInt()
@@ -1571,40 +1607,73 @@ class FirebaseTravelRepository(
                 }
             }
 
+            // Save ALL new items first before deleting old items when replacing.
+            // If any write fails, roll back only the newly created partial items so the old itinerary stays intact.
+            val createdRefs = mutableListOf<DocumentReference>()
             var writtenCount = 0
-            items.chunked(400).forEach { chunk ->
-                val batch = db.batch()
-                for (req in chunk) {
-                    val safeDay = req.dayNumber.coerceIn(1, 60)
-                    val safeTitle = req.title.trim().take(120)
-                    if (safeTitle.isBlank()) continue
-                    val order = (nextOrderByDay[safeDay] ?: 0).coerceAtMost(500)
-                    nextOrderByDay[safeDay] = order + 1
+            try {
+                items.chunked(400).forEach { chunk ->
+                    val batch = db.batch()
+                    val batchRefs = mutableListOf<DocumentReference>()
+                    for (req in chunk) {
+                        val safeDay = req.dayNumber.coerceIn(1, 60)
+                        val safeTitle = req.title.trim().take(120)
+                        if (safeTitle.isBlank()) continue
+                        val order = (nextOrderByDay[safeDay] ?: 0).coerceAtMost(500)
+                        nextOrderByDay[safeDay] = order + 1
 
-                    val docRef = itineraryCol.document()
-                    val payload = mutableMapOf<String, Any?>(
-                        "dayNumber" to safeDay,
-                        "title" to safeTitle,
-                        "description" to req.description.trim().take(500),
-                        "location" to req.location.trim().take(200),
-                        "startTime" to req.startTime.trim().take(40),
-                        "durationMinutes" to req.durationMinutes.coerceIn(5, 1440),
-                        "type" to ItineraryItemType.fromApi(req.type).apiValue,
-                        "status" to "planned",
-                        "order" to order,
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                    if (req.latitude != null && req.longitude != null &&
-                        req.latitude in -90.0..90.0 && req.longitude in -180.0..180.0
-                    ) {
-                        payload["latitude"] = req.latitude
-                        payload["longitude"] = req.longitude
+                        val docRef = itineraryCol.document()
+                        val payload = mutableMapOf<String, Any?>(
+                            "dayNumber" to safeDay,
+                            "title" to safeTitle,
+                            "description" to req.description.trim().take(500),
+                            "location" to req.location.trim().take(200),
+                            "startTime" to req.startTime.trim().take(40),
+                            "durationMinutes" to req.durationMinutes.coerceIn(5, 1440),
+                            "type" to ItineraryItemType.fromApi(req.type).apiValue,
+                            "status" to "planned",
+                            "order" to order,
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                        if (req.latitude != null && req.longitude != null &&
+                            req.latitude in -90.0..90.0 && req.longitude in -180.0..180.0
+                        ) {
+                            payload["latitude"] = req.latitude
+                            payload["longitude"] = req.longitude
+                        }
+                        batch.set(docRef, payload.filterValues { it != null })
+                        batchRefs.add(docRef)
                     }
-                    batch.set(docRef, payload.filterValues { it != null })
-                    writtenCount++
+                    if (batchRefs.isNotEmpty()) {
+                        createdRefs.addAll(batchRefs)
+                        batch.commit().await()
+                        writtenCount += batchRefs.size
+                    }
                 }
-                batch.commit().await()
+            } catch (e: Exception) {
+                if (createdRefs.isNotEmpty()) {
+                    createdRefs.chunked(400).forEach { refs ->
+                        runCatching {
+                            val rollbackBatch = db.batch()
+                            refs.forEach { rollbackBatch.delete(it) }
+                            rollbackBatch.commit().await()
+                        }
+                    }
+                }
+                throw e
+            }
+
+            if (replaceExisting && items.isNotEmpty() && writtenCount == 0) {
+                throw IllegalStateException("No valid itinerary stops were saved. Existing itinerary was kept.")
+            }
+
+            if (replaceExisting && existingDocs.isNotEmpty()) {
+                existingDocs.chunked(400).forEach { chunk ->
+                    val deleteBatch = db.batch()
+                    chunk.forEach { doc -> deleteBatch.delete(doc.reference) }
+                    deleteBatch.commit().await()
+                }
             }
 
             val modeLabel = if (replaceExisting) "replaced itinerary with" else "imported"
@@ -1653,27 +1722,26 @@ class FirebaseTravelRepository(
 
             val profile = fetchCurrentUserProfileOrFallback(uid)
             val groupRef = db.collection("groups").document(groupId)
-            val groupName = groupRef.get().await().getString("name").orEmpty()
+            val groupName = groupRef.getOfflineSafe()?.getString("name").orEmpty()
 
             // Verify selected itinerary items belong to this group
             if (originId != null) {
-                val originDoc = groupRef.collection("itinerary").document(originId).get().await()
-                if (!originDoc.exists()) {
+                val originDoc = groupRef.collection("itinerary").document(originId).getOfflineSafe()
+                if (originDoc == null || !originDoc.exists()) {
                     return Result.failure(IllegalStateException("Selected starting itinerary stop no longer exists in this group."))
                 }
             }
             if (destId != null) {
-                val destDoc = groupRef.collection("itinerary").document(destId).get().await()
-                if (!destDoc.exists()) {
+                val destDoc = groupRef.collection("itinerary").document(destId).getOfflineSafe()
+                if (destDoc == null || !destDoc.exists()) {
                     return Result.failure(IllegalStateException("Selected destination itinerary stop no longer exists in this group."))
                 }
             }
 
             // Enforce single ongoing movement at a time
-            val ongoing = groupRef.collection("movements")
-                .whereEqualTo("status", "ongoing")
-                .get()
-                .await()
+            val ongoing = getQueryOfflineSafe(
+                groupRef.collection("movements").whereEqualTo("status", "ongoing")
+            )
             if (!ongoing.isEmpty) {
                 return Result.failure(IllegalStateException("End the current ongoing movement before starting a new one."))
             }
@@ -1712,7 +1780,7 @@ class FirebaseTravelRepository(
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             ).filterValues { it != null }
-            mvRef.set(payload).await()
+            mvRef.set(payload).awaitWriteOrQueue(OperationType.CREATE, "$path/${mvRef.id}", notifyQueuedEvent = true)
             val daySuffix = validDay?.let { " (Day $it)" }.orEmpty()
             logActivity(groupId, groupName, "movement", profile.name, "Started movement$daySuffix: $cleanOrigin -> $cleanDestination")
             Result.success(
@@ -1750,14 +1818,14 @@ class FirebaseTravelRepository(
             val uid = requireUid()
             val profile = fetchCurrentUserProfileOrFallback(uid)
             val groupRef = db.collection("groups").document(groupId)
-            val groupName = groupRef.get().await().getString("name").orEmpty()
+            val groupName = groupRef.getOfflineSafe()?.getString("name").orEmpty()
             groupRef.collection("movements").document(movementId).update(
                 mapOf(
                     "status" to "completed",
                     "endedAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-            ).await()
+            ).awaitWriteOrQueue(OperationType.UPDATE, path, notifyQueuedEvent = true)
             logActivity(groupId, groupName, "movement", profile.name, "Completed active movement")
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -1783,7 +1851,7 @@ class FirebaseTravelRepository(
                 "content" to trimmed,
                 "createdAt" to FieldValue.serverTimestamp()
             )
-            msgRef.set(payload).await()
+            msgRef.set(payload).awaitWriteOrQueue(OperationType.CREATE, "$path/${msgRef.id}", notifyQueuedEvent = true)
             Result.success(
                 ChatMessage(
                     id = msgRef.id,
@@ -1815,21 +1883,28 @@ class FirebaseTravelRepository(
             val uid = requireUid()
             val profile = fetchCurrentUserProfileOrFallback(uid)
             val groupRef = db.collection("groups").document(groupId)
-            val groupSnap = groupRef.get().await()
-            val groupName = groupSnap.getString("name").orEmpty()
-            val memberUids = (groupSnap.get("memberUids") as? List<*>)?.mapNotNull { it as? String }.orEmpty()
+            val groupSnap = groupRef.getOfflineSafe()
+            val groupName = groupSnap?.getString("name").orEmpty()
+            val memberUids = (groupSnap?.get("memberUids") as? List<*>)?.mapNotNull { it as? String }.orEmpty()
 
             val pollRef = groupRef.collection("polls").document()
-            val optionMaps = options.take(10).mapIndexed { idx, label ->
+            val trimmedQuestion = question.trim().take(200)
+            val optionList = options.take(10).mapIndexed { idx, label ->
+                com.example.data.models.PollOption(
+                    id = "opt_${idx + 1}",
+                    text = label.trim().take(120)
+                )
+            }
+            val optionMaps = optionList.map { opt ->
                 mapOf(
-                    "id" to "opt_${idx + 1}",
-                    "text" to label.trim().take(120),
+                    "id" to opt.id,
+                    "text" to opt.text,
                     "voterUids" to emptyList<String>()
                 )
             }
             val payload = mapOf(
                 "groupId" to groupId,
-                "question" to question.trim().take(200),
+                "question" to trimmedQuestion,
                 "status" to "open",
                 "allowMultiple" to allowMultiple,
                 "closesAtMillis" to closesAtMillis.coerceAtLeast(0L),
@@ -1841,17 +1916,29 @@ class FirebaseTravelRepository(
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
-            pollRef.set(payload).await()
-            logActivity(groupId, groupName, "poll", profile.name, "Created poll: \"${question.trim()}\"")
+            pollRef.set(payload).awaitWriteOrQueue(OperationType.CREATE, "$path/${pollRef.id}", notifyQueuedEvent = true)
+            logActivity(groupId, groupName, "poll", profile.name, "Created poll: \"$trimmedQuestion\"")
             features.notifyGroupMembers(
                 memberUids = memberUids.filter { it != uid },
                 type = "poll",
                 title = "New Poll in $groupName",
-                message = "${profile.name}: ${question.trim()}",
+                message = "${profile.name}: $trimmedQuestion",
                 groupId = groupId
             )
-            val snap = pollRef.get().await()
-            Result.success(FirestoreDocumentMappers.toPoll(snap, uid))
+            Result.success(
+                Poll(
+                    id = pollRef.id,
+                    groupId = groupId,
+                    question = trimmedQuestion,
+                    status = "open",
+                    options = optionList,
+                    allowMultiple = allowMultiple,
+                    closesAtMillis = closesAtMillis.coerceAtLeast(0L),
+                    resultsVisibility = resultsVisibility.apiValue,
+                    createdByUid = uid,
+                    createdByName = profile.name.take(80)
+                )
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1860,6 +1947,7 @@ class FirebaseTravelRepository(
     }
 
     override suspend fun castVote(groupId: String, pollId: String, optionId: String): Result<Unit> {
+        FirestoreWriteHelper.requireOnline()?.let { return Result.failure(it.exceptionOrNull()!!) }
         val path = "groups/$groupId/polls/$pollId/votes"
         return try {
             val uid = requireUid()
@@ -1926,18 +2014,18 @@ class FirebaseTravelRepository(
             val uid = requireUid()
             val profile = fetchCurrentUserProfileOrFallback(uid)
             val groupRef = db.collection("groups").document(groupId)
-            val groupSnap = groupRef.get().await()
-            val groupName = groupSnap.getString("name").orEmpty()
-            val memberUids = (groupSnap.get("memberUids") as? List<*>)?.mapNotNull { it as? String }.orEmpty()
-            val pollSnap = groupRef.collection("polls").document(pollId).get().await()
-            val question = pollSnap.getString("question").orEmpty()
+            val groupSnap = groupRef.getOfflineSafe()
+            val groupName = groupSnap?.getString("name").orEmpty()
+            val memberUids = (groupSnap?.get("memberUids") as? List<*>)?.mapNotNull { it as? String }.orEmpty()
+            val pollSnap = groupRef.collection("polls").document(pollId).getOfflineSafe()
+            val question = pollSnap?.getString("question").orEmpty()
 
             groupRef.collection("polls").document(pollId).update(
                 mapOf(
                     "status" to "closed",
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-            ).await()
+            ).awaitWriteOrQueue(OperationType.UPDATE, path, notifyQueuedEvent = true)
             logActivity(groupId, groupName, "poll", profile.name, "Closed poll: \"$question\"")
             features.notifyGroupMembers(
                 memberUids = memberUids.filter { it != uid },
@@ -1957,7 +2045,7 @@ class FirebaseTravelRepository(
     // --- Helpers ---
 
     private suspend fun fetchCurrentUserProfileOrFallback(uid: String): UserProfile {
-        val snap = runCatching { db.collection("users").document(uid).get().await() }.getOrNull()
+        val snap = db.collection("users").document(uid).getOfflineSafe()
         return snap?.let { FirestoreDocumentMappers.toUserProfile(it) }
             ?: UserProfile(
                 id = uid,
@@ -1987,7 +2075,8 @@ class FirebaseTravelRepository(
     ) {
         val uid = auth.currentUser?.uid ?: return
         runCatching {
-            db.collection("groups").document(groupId).collection("activities").add(
+            val actRef = db.collection("groups").document(groupId).collection("activities").document()
+            actRef.set(
                 mapOf(
                     "groupId" to groupId,
                     "groupName" to groupName,
@@ -1997,7 +2086,11 @@ class FirebaseTravelRepository(
                     "description" to description.take(400),
                     "createdAt" to FieldValue.serverTimestamp()
                 )
-            ).await()
+            ).awaitWriteOrQueue(
+                OperationType.CREATE,
+                "groups/$groupId/activities/${actRef.id}",
+                notifyQueuedEvent = false
+            )
         }
     }
 }

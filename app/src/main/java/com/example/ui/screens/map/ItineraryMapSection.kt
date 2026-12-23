@@ -51,6 +51,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,11 +67,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import com.example.data.models.ItineraryItem
 import com.example.data.models.UpdateItineraryItemRequest
 import com.example.data.remote.GeocodedLocation
 import com.example.ui.components.BadgeTone
 import com.example.ui.components.EmptyStateCard
+import com.example.ui.components.ErrorBanner
 import com.example.ui.components.PlaceSearchPickerDialog
 import com.example.ui.components.PrimaryButton
 import com.example.ui.components.SecondaryButton
@@ -98,7 +101,7 @@ import kotlin.math.max
 @Composable
 fun ItineraryMapSection(
     uiState: GroupDetailUiState,
-    onUpdateItemCoordinates: (String, UpdateItineraryItemRequest) -> Unit,
+    onUpdateItemCoordinates: (String, UpdateItineraryItemRequest, () -> Unit, (String) -> Unit) -> Unit,
     onSearchPlaces: (String, (Result<List<GeocodedLocation>>) -> Unit) -> Unit
 ) {
     val context = LocalContext.current
@@ -115,7 +118,7 @@ fun ItineraryMapSection(
 
     var selectedStopId by remember(mappedItems) { mutableStateOf(mappedItems.firstOrNull()?.id) }
     val selectedStop = mappedItems.firstOrNull { it.id == selectedStopId } ?: mappedItems.firstOrNull()
-    var editingLocationItem by remember { mutableStateOf<ItineraryItem?>(null) }
+    var editingLocationItemId by rememberSaveable { mutableStateOf<String?>(null) }
 
     val totalRouteKm = remember(mappedItems) {
         var sum = 0.0
@@ -273,7 +276,7 @@ fun ItineraryMapSection(
                         if (canManageLocations) {
                             SecondaryButton(
                                 text = "Edit Pin",
-                                onClick = { editingLocationItem = selectedStop },
+                                onClick = { editingLocationItemId = selectedStop.id },
                                 icon = Icons.Outlined.EditLocationAlt
                             )
                         }
@@ -334,7 +337,7 @@ fun ItineraryMapSection(
                             )
                         }
                         if (canManageLocations) {
-                            IconButton(onClick = { editingLocationItem = item }) {
+                            IconButton(onClick = { editingLocationItemId = item.id }) {
                                 Icon(
                                     imageVector = Icons.Outlined.EditLocationAlt,
                                     contentDescription = "Edit coordinates for ${item.title}",
@@ -406,7 +409,7 @@ fun ItineraryMapSection(
                         if (canManageLocations) {
                             SecondaryButton(
                                 text = "Pin",
-                                onClick = { editingLocationItem = item },
+                                onClick = { editingLocationItemId = item.id },
                                 icon = Icons.Outlined.LocationOn
                             )
                         } else if (item.location.isNotBlank() || item.title.isNotBlank()) {
@@ -431,24 +434,29 @@ fun ItineraryMapSection(
         item { Spacer(Modifier.height(24.dp)) }
     }
 
+    val editingLocationItem = remember(editingLocationItemId, allItems) {
+        editingLocationItemId?.let { id -> allItems.firstOrNull { it.id == id } }
+    }
     editingLocationItem?.let { item ->
         CoordinateEditorDialog(
             item = item,
             defaultDestinationHint = uiState.group?.destination.orEmpty(),
             biasLatitude = uiState.group?.destinationLatitude,
             biasLongitude = uiState.group?.destinationLongitude,
-            onDismiss = { editingLocationItem = null },
+            isSubmitting = uiState.isBusy,
+            onDismiss = { editingLocationItemId = null },
             onSearchPlaces = onSearchPlaces,
-            onSave = { lat, lng ->
+            onSave = { lat, lng, onSuccess, onError ->
                 onUpdateItemCoordinates(
                     item.id,
                     UpdateItineraryItemRequest(
                         latitude = lat,
                         longitude = lng,
                         clearCoordinates = (lat == null || lng == null)
-                    )
+                    ),
+                    onSuccess,
+                    onError
                 )
-                editingLocationItem = null
             }
         )
     }
@@ -637,9 +645,10 @@ private fun CoordinateEditorDialog(
     defaultDestinationHint: String,
     biasLatitude: Double?,
     biasLongitude: Double?,
+    isSubmitting: Boolean,
     onDismiss: () -> Unit,
     onSearchPlaces: (String, (Result<List<GeocodedLocation>>) -> Unit) -> Unit,
-    onSave: (Double?, Double?) -> Unit
+    onSave: (Double?, Double?, () -> Unit, (String) -> Unit) -> Unit
 ) {
     val initialQuery = remember(item, defaultDestinationHint) {
         listOf(item.title, item.location, defaultDestinationHint)
@@ -647,13 +656,18 @@ private fun CoordinateEditorDialog(
             .take(2)
             .joinToString(", ")
     }
-    var latText by remember { mutableStateOf(item.latitude?.toString().orEmpty()) }
-    var lngText by remember { mutableStateOf(item.longitude?.toString().orEmpty()) }
-    var feedback by remember { mutableStateOf<String?>(null) }
-    var showPlacePicker by remember { mutableStateOf(false) }
+    var latText by rememberSaveable(item.id) { mutableStateOf(item.latitude?.toString().orEmpty()) }
+    var lngText by rememberSaveable(item.id) { mutableStateOf(item.longitude?.toString().orEmpty()) }
+    var feedback by rememberSaveable(item.id) { mutableStateOf<String?>(null) }
+    var errorText by rememberSaveable(item.id) { mutableStateOf<String?>(null) }
+    var showPlacePicker by rememberSaveable(item.id) { mutableStateOf(false) }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isSubmitting) onDismiss() },
+        properties = DialogProperties(
+            dismissOnBackPress = !isSubmitting,
+            dismissOnClickOutside = !isSubmitting
+        ),
         containerColor = CardBackground,
         title = {
             Text(
@@ -666,6 +680,9 @@ private fun CoordinateEditorDialog(
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (errorText != null) {
+                    ErrorBanner(message = errorText!!, onDismiss = { errorText = null })
+                }
                 Text(
                     text = item.title,
                     style = MaterialTheme.typography.bodyMedium.copy(
@@ -688,7 +705,7 @@ private fun CoordinateEditorDialog(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     TravelTextField(
                         value = latText,
-                        onValueChange = { latText = it },
+                        onValueChange = { latText = it; errorText = null },
                         label = "Latitude",
                         placeholder = "15.5553",
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
@@ -696,7 +713,7 @@ private fun CoordinateEditorDialog(
                     )
                     TravelTextField(
                         value = lngText,
-                        onValueChange = { lngText = it },
+                        onValueChange = { lngText = it; errorText = null },
                         label = "Longitude",
                         placeholder = "73.7517",
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
@@ -708,19 +725,27 @@ private fun CoordinateEditorDialog(
         confirmButton = {
             PrimaryButton(
                 text = "Save Pin",
+                isLoading = isSubmitting,
+                enabled = !isSubmitting,
                 onClick = {
                     val lat = latText.trim().toDoubleOrNull()
                     val lng = lngText.trim().toDoubleOrNull()
                     if (lat == null || lng == null || lat !in -90.0..90.0 || lng !in -180.0..180.0) {
-                        feedback = "Enter valid latitude (-90..90) and longitude (-180..180)."
+                        errorText = "Enter valid latitude (-90..90) and longitude (-180..180)."
                         return@PrimaryButton
                     }
-                    onSave(lat, lng)
+                    errorText = null
+                    onSave(
+                        lat,
+                        lng,
+                        onDismiss,
+                        { err -> errorText = err }
+                    )
                 }
             )
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel", color = SecondaryText) }
+            TextButton(onClick = onDismiss, enabled = !isSubmitting) { Text("Cancel", color = SecondaryText) }
         }
     )
 

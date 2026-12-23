@@ -13,9 +13,12 @@ import com.example.data.models.TripBudget
 import com.example.data.models.UserProfile
 import com.example.utils.Formatters
 import com.example.utils.TravelFinanceCalculator
+import com.example.data.firebase.FirestoreWriteHelper.awaitWriteOrQueue
+import com.example.data.firebase.FirestoreWriteHelper.getOfflineSafe
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -114,14 +117,14 @@ internal class FirebaseGroupFeaturesRepository(
             val uid = requireUid()
             val profile = profileFetcher(uid)
             val groupRef = db.collection("groups").document(groupId)
-            val groupName = groupRef.get().await().getString("name").orEmpty()
+            val groupName = groupRef.getOfflineSafe()?.getString("name").orEmpty()
             val updates = mutableMapOf<String, Any?>(
                 "status" to if (completed) "completed" else "active",
                 "reopened" to !completed,
                 "completedAt" to if (completed) FieldValue.serverTimestamp() else null,
                 "updatedAt" to FieldValue.serverTimestamp()
             )
-            groupRef.update(updates).await()
+            groupRef.update(updates).awaitWriteOrQueue(OperationType.UPDATE, path, notifyQueuedEvent = true)
             activityLogger(
                 groupId,
                 groupName,
@@ -139,26 +142,49 @@ internal class FirebaseGroupFeaturesRepository(
 
     // --- Budgets & Deduplicated Threshold Alerts ---
 
+    suspend fun getGroupBudgetSnapshot(groupId: String): Result<TripBudget?> {
+        val path = "groups/$groupId/budgets/summary"
+        return try {
+            requireUid()
+            val ref = db.collection("groups").document(groupId).collection("budgets").document("summary")
+            val snap = if (FirestoreWriteHelper.isOnline()) {
+                runCatching { ref.get().await() }.getOrElse { ref.get(Source.CACHE).await() }
+            } else {
+                ref.get(Source.CACHE).await()
+            }
+            Result.success(if (snap.exists()) FirestoreDocumentMappers.toTripBudget(snap) else null)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(Exception(handleFirestoreError(e, OperationType.GET, path), e))
+        }
+    }
+
     suspend fun saveTripBudget(
         groupId: String,
         totalBudget: Double,
-        memberLimits: Map<String, Double>
+        memberLimits: Map<String, Double>,
+        preserveMemberLimits: Boolean = false
     ): Result<Unit> {
         val path = "groups/$groupId/budgets/summary"
         return try {
             val uid = requireUid()
             val profile = profileFetcher(uid)
             val groupRef = db.collection("groups").document(groupId)
-            val groupName = groupRef.get().await().getString("name").orEmpty()
+            val groupName = groupRef.getOfflineSafe()?.getString("name").orEmpty()
             val budgetRef = groupRef.collection("budgets").document("summary")
-            val existing = budgetRef.get().await()
+            val existing = if (preserveMemberLimits && FirestoreWriteHelper.isOnline()) {
+                budgetRef.get().await()
+            } else {
+                budgetRef.getOfflineSafe()
+            }
 
-            val sanitizedLimits = memberLimits
-                .filterValues { it >= 0.0 }
-                .mapValues { (_, v) -> TravelFinanceCalculator.fromPaise(TravelFinanceCalculator.toPaise(v)) }
             val cleanTotal = TravelFinanceCalculator.fromPaise(TravelFinanceCalculator.toPaise(totalBudget.coerceAtLeast(0.0)))
 
-            if (!existing.exists()) {
+            if (existing == null || !existing.exists()) {
+                val sanitizedLimits = memberLimits
+                    .filterValues { it >= 0.0 }
+                    .mapValues { (_, v) -> TravelFinanceCalculator.fromPaise(TravelFinanceCalculator.toPaise(v)) }
                 budgetRef.set(
                     mapOf(
                         "groupId" to groupId,
@@ -170,8 +196,24 @@ internal class FirebaseGroupFeaturesRepository(
                         "createdAt" to FieldValue.serverTimestamp(),
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
-                ).await()
+                ).awaitWriteOrQueue(OperationType.CREATE, path, notifyQueuedEvent = true)
             } else {
+                val effectiveLimits: Map<String, Double> = if (preserveMemberLimits) {
+                    val existingRaw = existing.get("memberLimits") as? Map<*, *>
+                    existingRaw?.entries
+                        ?.mapNotNull { (k, v) ->
+                            val uidKey = k as? String ?: return@mapNotNull null
+                            val numVal = (v as? Number)?.toDouble() ?: return@mapNotNull null
+                            if (numVal >= 0.0) {
+                                uidKey to TravelFinanceCalculator.fromPaise(TravelFinanceCalculator.toPaise(numVal))
+                            } else null
+                        }?.toMap().orEmpty()
+                } else {
+                    memberLimits
+                        .filterValues { it >= 0.0 }
+                        .mapValues { (_, v) -> TravelFinanceCalculator.fromPaise(TravelFinanceCalculator.toPaise(v)) }
+                }
+
                 // Reset notifiedThresholds when the overall budget amount changes so thresholds re-evaluate accurately
                 val oldBudget = (existing.get("totalBudget") as? Number)?.toDouble() ?: 0.0
                 val keptThresholds = if (TravelFinanceCalculator.toPaise(oldBudget) == TravelFinanceCalculator.toPaise(cleanTotal)) {
@@ -183,12 +225,12 @@ internal class FirebaseGroupFeaturesRepository(
                     mapOf(
                         "totalBudget" to cleanTotal,
                         "currency" to Formatters.DEFAULT_CURRENCY_CODE,
-                        "memberLimits" to sanitizedLimits,
+                        "memberLimits" to effectiveLimits,
                         "notifiedThresholds" to keptThresholds,
                         "updatedByUid" to uid,
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
-                ).await()
+                ).awaitWriteOrQueue(OperationType.UPDATE, path, notifyQueuedEvent = true)
             }
 
             activityLogger(
@@ -198,7 +240,9 @@ internal class FirebaseGroupFeaturesRepository(
                 profile.name,
                 "Set trip budget to ${Formatters.formatCurrency(cleanTotal, Formatters.DEFAULT_CURRENCY_CODE)}"
             )
-            evaluateAndDispatchBudgetAlerts(groupId)
+            if (FirestoreWriteHelper.isOnline()) {
+                evaluateAndDispatchBudgetAlerts(groupId)
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -278,7 +322,7 @@ internal class FirebaseGroupFeaturesRepository(
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
-        ).await()
+        ).awaitWriteOrQueue(OperationType.CREATE, "groups/$groupId/receipts/${receiptRef.id}", notifyQueuedEvent = false)
         return receiptRef.id
     }
 
@@ -319,12 +363,15 @@ internal class FirebaseGroupFeaturesRepository(
                     "receiptSizeBytes" to draft.sizeBytes,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-            ).await()
+            ).awaitWriteOrQueue(OperationType.UPDATE, path, notifyQueuedEvent = true)
             if (!existingReceiptId.isNullOrBlank()) {
-                runCatching { groupRef.collection("receipts").document(existingReceiptId).delete().await() }
+                runCatching {
+                    groupRef.collection("receipts").document(existingReceiptId).delete()
+                        .awaitWriteOrQueue(OperationType.DELETE, "groups/$groupId/receipts/$existingReceiptId")
+                }
             }
             val profile = profileFetcher(uid)
-            val groupName = groupRef.get().await().getString("name").orEmpty()
+            val groupName = groupRef.getOfflineSafe()?.getString("name").orEmpty()
             activityLogger(groupId, groupName, "expense", profile.name, "Attached receipt \"${draft.fileName}\"")
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -347,8 +394,11 @@ internal class FirebaseGroupFeaturesRepository(
                     "receiptSizeBytes" to null,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-            ).await()
-            runCatching { groupRef.collection("receipts").document(receiptId).delete().await() }
+            ).awaitWriteOrQueue(OperationType.UPDATE, path, notifyQueuedEvent = true)
+            runCatching {
+                groupRef.collection("receipts").document(receiptId).delete()
+                    .awaitWriteOrQueue(OperationType.DELETE, "groups/$groupId/receipts/$receiptId")
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -365,11 +415,10 @@ internal class FirebaseGroupFeaturesRepository(
             val uid = requireUid()
             val profile = profileFetcher(uid)
             val groupRef = db.collection("groups").document(groupId)
-            val groupSnap = groupRef.get().await()
-            val groupName = groupSnap.getString("name").orEmpty()
-            val memberUids = (groupSnap.get("memberUids") as? List<*>)?.mapNotNull { it as? String }.orEmpty()
-            val expSnap = groupRef.collection("expenses").document(expenseId).get().await()
-            val expDesc = expSnap.getString("description").orEmpty().ifBlank { "an expense" }
+            val groupSnap = groupRef.getOfflineSafe()
+            val memberUids = (groupSnap?.get("memberUids") as? List<*>)?.mapNotNull { it as? String }.orEmpty()
+            val expSnap = groupRef.collection("expenses").document(expenseId).getOfflineSafe()
+            val expDesc = expSnap?.getString("description").orEmpty().ifBlank { "an expense" }
 
             val commentRef = groupRef.collection("expenses").document(expenseId).collection("comments").document()
             val cleanText = text.trim().take(1000)
@@ -383,7 +432,7 @@ internal class FirebaseGroupFeaturesRepository(
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-            ).await()
+            ).awaitWriteOrQueue(OperationType.CREATE, path, notifyQueuedEvent = true)
 
             notifyGroupMembers(
                 memberUids = memberUids.filter { it != uid },
@@ -417,7 +466,7 @@ internal class FirebaseGroupFeaturesRepository(
                 .collection("expenses").document(expenseId)
                 .collection("comments").document(commentId)
                 .update(mapOf("text" to text.trim().take(1000), "updatedAt" to FieldValue.serverTimestamp()))
-                .await()
+                .awaitWriteOrQueue(OperationType.UPDATE, path, notifyQueuedEvent = true)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -434,7 +483,7 @@ internal class FirebaseGroupFeaturesRepository(
                 .collection("expenses").document(expenseId)
                 .collection("comments").document(commentId)
                 .delete()
-                .await()
+                .awaitWriteOrQueue(OperationType.DELETE, path, notifyQueuedEvent = true)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -457,9 +506,9 @@ internal class FirebaseGroupFeaturesRepository(
             val uid = requireUid()
             val profile = profileFetcher(uid)
             val groupRef = db.collection("groups").document(groupId)
-            val groupSnap = groupRef.get().await()
-            val groupName = groupSnap.getString("name").orEmpty()
-            val memberUids = (groupSnap.get("memberUids") as? List<*>)?.mapNotNull { it as? String }.orEmpty()
+            val groupSnap = groupRef.getOfflineSafe()
+            val groupName = groupSnap?.getString("name").orEmpty()
+            val memberUids = (groupSnap?.get("memberUids") as? List<*>)?.mapNotNull { it as? String }.orEmpty()
 
             val safeTitle = title.trim().take(140).ifBlank { "Group Announcement" }
             val safeDesc = description.trim().take(1500).ifBlank { safeTitle }
@@ -476,7 +525,7 @@ internal class FirebaseGroupFeaturesRepository(
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-            ).await()
+            ).awaitWriteOrQueue(OperationType.CREATE, path, notifyQueuedEvent = true)
 
             activityLogger(groupId, groupName, "announcement", profile.name, "Posted announcement: \"${title.trim()}\"")
             if (pinned || priority.isImportant()) {
@@ -519,7 +568,7 @@ internal class FirebaseGroupFeaturesRepository(
                         "pinned" to pinned,
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
-                ).await()
+                ).awaitWriteOrQueue(OperationType.UPDATE, path, notifyQueuedEvent = true)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -535,7 +584,7 @@ internal class FirebaseGroupFeaturesRepository(
             db.collection("groups").document(groupId)
                 .collection("announcements").document(announcementId)
                 .delete()
-                .await()
+                .awaitWriteOrQueue(OperationType.DELETE, path, notifyQueuedEvent = true)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -555,7 +604,7 @@ internal class FirebaseGroupFeaturesRepository(
                         "readByUids" to FieldValue.arrayUnion(uid),
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
-                ).await()
+                ).awaitWriteOrQueue(OperationType.UPDATE, path, notifyQueuedEvent = false)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -580,7 +629,7 @@ internal class FirebaseGroupFeaturesRepository(
             val uid = requireUid()
             val profile = profileFetcher(uid)
             val groupRef = db.collection("groups").document(groupId)
-            val groupName = groupRef.get().await().getString("name").orEmpty()
+            val groupName = groupRef.getOfflineSafe()?.getString("name").orEmpty()
 
             groupRef.collection("tasks").document().set(
                 mapOf(
@@ -597,7 +646,7 @@ internal class FirebaseGroupFeaturesRepository(
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-            ).await()
+            ).awaitWriteOrQueue(OperationType.CREATE, path, notifyQueuedEvent = true)
 
             activityLogger(groupId, groupName, "task", profile.name, "Assigned task \"${title.trim()}\" to $assignedToName")
             if (assignedToUid != uid) {
@@ -644,7 +693,7 @@ internal class FirebaseGroupFeaturesRepository(
                         "status" to status.apiValue,
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
-                ).await()
+                ).awaitWriteOrQueue(OperationType.UPDATE, path, notifyQueuedEvent = true)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -659,13 +708,13 @@ internal class FirebaseGroupFeaturesRepository(
             val uid = requireUid()
             val profile = profileFetcher(uid)
             val groupRef = db.collection("groups").document(groupId)
-            val groupName = groupRef.get().await().getString("name").orEmpty()
+            val groupName = groupRef.getOfflineSafe()?.getString("name").orEmpty()
             groupRef.collection("tasks").document(taskId).update(
                 mapOf(
                     "status" to status.apiValue,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-            ).await()
+            ).awaitWriteOrQueue(OperationType.UPDATE, path, notifyQueuedEvent = true)
             activityLogger(groupId, groupName, "task", profile.name, "Updated task status to ${status.label}")
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -679,7 +728,8 @@ internal class FirebaseGroupFeaturesRepository(
         val path = "groups/$groupId/tasks/$taskId"
         return try {
             requireUid()
-            db.collection("groups").document(groupId).collection("tasks").document(taskId).delete().await()
+            db.collection("groups").document(groupId).collection("tasks").document(taskId).delete()
+                .awaitWriteOrQueue(OperationType.DELETE, path, notifyQueuedEvent = true)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -703,7 +753,7 @@ internal class FirebaseGroupFeaturesRepository(
             val uid = requireUid()
             val profile = profileFetcher(uid)
             val groupRef = db.collection("groups").document(groupId)
-            val groupName = groupRef.get().await().getString("name").orEmpty()
+            val groupName = groupRef.getOfflineSafe()?.getString("name").orEmpty()
             val safeName = name.trim().take(100)
             val safePhone = phoneNumber.trim().take(32)
             if (safeName.isBlank() || safePhone.length < 3) {
@@ -721,7 +771,7 @@ internal class FirebaseGroupFeaturesRepository(
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-            ).await()
+            ).awaitWriteOrQueue(OperationType.CREATE, path, notifyQueuedEvent = true)
             activityLogger(groupId, groupName, "emergency", profile.name, "Added emergency contact \"${name.trim()}\"")
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -759,7 +809,7 @@ internal class FirebaseGroupFeaturesRepository(
                         "isPrimary" to isPrimary,
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
-                ).await()
+                ).awaitWriteOrQueue(OperationType.UPDATE, path, notifyQueuedEvent = true)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -775,7 +825,7 @@ internal class FirebaseGroupFeaturesRepository(
             db.collection("groups").document(groupId)
                 .collection("emergencyContacts").document(contactId)
                 .delete()
-                .await()
+                .awaitWriteOrQueue(OperationType.DELETE, path, notifyQueuedEvent = true)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -794,6 +844,22 @@ internal class FirebaseGroupFeaturesRepository(
         groupId: String
     ) {
         for (targetUid in memberUids.distinct()) {
+            if (!FirestoreWriteHelper.isOnline()) {
+                runCatching {
+                    db.collection("users").document(targetUid).collection("notifications").document().set(
+                        mapOf(
+                            "type" to type,
+                            "title" to title.take(120),
+                            "message" to message.take(500),
+                            "groupId" to groupId,
+                            "read" to false,
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                }
+                continue
+            }
             runCatching {
                 db.collection("users").document(targetUid).collection("notifications").add(
                     mapOf(

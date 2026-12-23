@@ -78,13 +78,16 @@ import com.example.ui.theme.SurfaceSubtle
 import com.example.utils.Formatters
 import com.example.utils.TravelFinanceCalculator
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun EditableTransportationCard(
     transports: List<ExtractedTransport>,
+    availableDays: List<Int> = listOf(1),
     includeAsStops: Boolean,
     onToggleIncludeAsStops: (Boolean) -> Unit,
     onAddTransport: () -> Unit,
     onEditTransport: (ExtractedTransport) -> Unit,
+    onAssignTransportDay: (String, Int) -> Unit = { _, _ -> },
     onRemoveTransport: (String) -> Unit
 ) {
     TravelCard(modifier = Modifier.testTag("pdf_transportation_card")) {
@@ -155,11 +158,42 @@ fun EditableTransportationCard(
                             style = MaterialTheme.typography.bodyMedium.copy(color = MainText, fontWeight = FontWeight.SemiBold)
                         )
                         val detailLine = listOfNotNull(
+                            t.date?.takeIf { it.isNotBlank() },
                             t.departureTime?.let { "Dep: $it" },
                             t.arrivalTime?.let { "Arr: $it" },
                             t.distanceText
                         ).joinToString(" • ")
+                        Spacer(Modifier.height(4.dp))
+                        if (t.hasAssignedDay) {
+                            StatusPill(
+                                label = "Day ${t.dayNumber}",
+                                tone = BadgeTone.PRIMARY
+                            )
+                        } else {
+                            StatusPill(
+                                label = "Day not set — pick a day",
+                                tone = BadgeTone.WARNING
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                availableDays.forEach { d ->
+                                    FilterChip(
+                                        selected = false,
+                                        onClick = { onAssignTransportDay(t.id, d) },
+                                        label = { Text("Day $d") },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            containerColor = SurfaceSubtle,
+                                            labelColor = MainText
+                                        )
+                                    )
+                                }
+                            }
+                        }
                         if (detailLine.isNotBlank()) {
+                            Spacer(Modifier.height(4.dp))
                             Text(detailLine, style = MaterialTheme.typography.bodySmall.copy(color = PrimaryIndigo))
                         }
                         if (t.notes.isNotBlank()) {
@@ -261,6 +295,7 @@ fun EditableEstimatedCostsCard(
     plan: ExtractedTravelPlan,
     editingEstimateId: String?,
     transferBudget: Boolean,
+    isExistingGroup: Boolean = false,
     onToggleTransferBudget: (Boolean) -> Unit,
     onAddEstimateInline: () -> Unit,
     onToggleInlineEditEstimate: (String) -> Unit,
@@ -391,7 +426,11 @@ fun EditableEstimatedCostsCard(
                             style = MaterialTheme.typography.labelLarge.copy(color = MainText)
                         )
                         Text(
-                            text = "Applied only if you are the group Admin (or creating a new trip)",
+                            text = if (isExistingGroup) {
+                                "OFF by default for existing groups. If turned on, existing member limits are kept."
+                            } else {
+                                "Applied only if you are the group Admin (or creating a new trip)"
+                            },
                             style = MaterialTheme.typography.labelSmall.copy(color = SecondaryText)
                         )
                     }

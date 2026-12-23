@@ -36,6 +36,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -43,12 +44,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import com.example.data.models.GroupMember
 import com.example.data.models.GroupTask
 import com.example.data.models.TaskPriority
 import com.example.data.models.TaskStatus
 import com.example.ui.components.BadgeTone
 import com.example.ui.components.EmptyStateCard
+import com.example.ui.components.ErrorBanner
 import com.example.ui.components.PrimaryButton
 import com.example.ui.components.StatusPill
 import com.example.ui.components.TravelCard
@@ -76,14 +79,14 @@ private enum class TaskFilter(val label: String) {
 fun TasksSection(
     uiState: GroupDetailUiState,
     currentUserId: String,
-    onCreateTask: (String, String, String, String, String, TaskPriority) -> Unit,
+    onCreateTask: (String, String, String, String, String, TaskPriority, () -> Unit, (String) -> Unit) -> Unit,
     onUpdateTaskStatus: (String, TaskStatus) -> Unit,
     onDeleteTask: (String) -> Unit
 ) {
     val canManage = uiState.currentUserRole.canManageTasks()
     var filter by remember { mutableStateOf(TaskFilter.ALL) }
-    var showCreateDialog by remember { mutableStateOf(false) }
-    var deletingTask by remember { mutableStateOf<GroupTask?>(null) }
+    var showCreateDialog by rememberSaveable { mutableStateOf(false) }
+    var deletingTaskId by rememberSaveable { mutableStateOf<String?>(null) }
 
     val filteredTasks = remember(uiState.tasks, filter, currentUserId) {
         when (filter) {
@@ -207,7 +210,7 @@ fun TasksSection(
                             StatusPill(label = "${task.parsedPriority.label} Priority", tone = priorityTone)
                         }
                         if (canManage) {
-                            IconButton(onClick = { deletingTask = task }) {
+                            IconButton(onClick = { deletingTaskId = task.id }) {
                                 Icon(
                                     imageVector = Icons.Outlined.DeleteOutline,
                                     contentDescription = "Delete task",
@@ -288,17 +291,20 @@ fun TasksSection(
     if (showCreateDialog) {
         CreateTaskDialog(
             members = uiState.members,
+            isSubmitting = uiState.isBusy,
             onDismiss = { showCreateDialog = false },
-            onSave = { title, desc, uid, name, due, priority ->
-                onCreateTask(title, desc, uid, name, due, priority)
-                showCreateDialog = false
+            onSave = { title, desc, uid, name, due, priority, onSuccess, onError ->
+                onCreateTask(title, desc, uid, name, due, priority, onSuccess, onError)
             }
         )
     }
 
+    val deletingTask = remember(deletingTaskId, uiState.tasks) {
+        deletingTaskId?.let { id -> uiState.tasks.firstOrNull { it.id == id } }
+    }
     deletingTask?.let { target ->
         AlertDialog(
-            onDismissRequest = { deletingTask = null },
+            onDismissRequest = { deletingTaskId = null },
             containerColor = CardBackground,
             title = { Text("Delete Task?", color = MainText, fontWeight = FontWeight.Bold) },
             text = { Text("Remove task \"${target.title}\"?", color = SecondaryText) },
@@ -306,12 +312,12 @@ fun TasksSection(
                 TextButton(
                     onClick = {
                         onDeleteTask(target.id)
-                        deletingTask = null
+                        deletingTaskId = null
                     }
                 ) { Text("Delete", color = DangerRed, fontWeight = FontWeight.Bold) }
             },
             dismissButton = {
-                TextButton(onClick = { deletingTask = null }) { Text("Cancel", color = SecondaryText) }
+                TextButton(onClick = { deletingTaskId = null }) { Text("Cancel", color = SecondaryText) }
             }
         )
     }
@@ -320,17 +326,27 @@ fun TasksSection(
 @Composable
 private fun CreateTaskDialog(
     members: List<GroupMember>,
+    isSubmitting: Boolean,
     onDismiss: () -> Unit,
-    onSave: (String, String, String, String, String, TaskPriority) -> Unit
+    onSave: (String, String, String, String, String, TaskPriority, () -> Unit, (String) -> Unit) -> Unit
 ) {
-    var title by remember { mutableStateOf("") }
-    var description by remember { mutableStateOf("") }
-    var dueDate by remember { mutableStateOf("") }
-    var priority by remember { mutableStateOf(TaskPriority.MEDIUM) }
-    var selectedMember by remember(members) { mutableStateOf(members.firstOrNull()) }
+    var title by rememberSaveable { mutableStateOf("") }
+    var description by rememberSaveable { mutableStateOf("") }
+    var dueDate by rememberSaveable { mutableStateOf("") }
+    var priorityName by rememberSaveable { mutableStateOf(TaskPriority.MEDIUM.name) }
+    val priority = TaskPriority.entries.firstOrNull { it.name == priorityName } ?: TaskPriority.MEDIUM
+    var selectedMemberId by rememberSaveable(members.firstOrNull()?.userId) {
+        mutableStateOf(members.firstOrNull()?.userId.orEmpty())
+    }
+    val selectedMember = members.firstOrNull { it.userId == selectedMemberId } ?: members.firstOrNull()
+    var errorText by rememberSaveable { mutableStateOf<String?>(null) }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isSubmitting) onDismiss() },
+        properties = DialogProperties(
+            dismissOnBackPress = !isSubmitting,
+            dismissOnClickOutside = !isSubmitting
+        ),
         containerColor = CardBackground,
         title = {
             Text(
@@ -345,9 +361,12 @@ private fun CreateTaskDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                if (errorText != null) {
+                    ErrorBanner(message = errorText!!, onDismiss = { errorText = null })
+                }
                 TravelTextField(
                     value = title,
-                    onValueChange = { title = it },
+                    onValueChange = { title = it; errorText = null },
                     label = "Task Title",
                     placeholder = "e.g., Book self-drive SUV",
                     testTag = "task_title_input"
@@ -374,7 +393,7 @@ private fun CreateTaskDialog(
                     items(members, key = { it.userId }) { m ->
                         FilterChip(
                             selected = selectedMember?.userId == m.userId,
-                            onClick = { selectedMember = m },
+                            onClick = { selectedMemberId = m.userId },
                             label = { Text(m.name.ifBlank { m.email }) },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = PrimaryIndigoSoft,
@@ -388,7 +407,7 @@ private fun CreateTaskDialog(
                     items(TaskPriority.entries) { p ->
                         FilterChip(
                             selected = priority == p,
-                            onClick = { priority = p },
+                            onClick = { priorityName = p.name },
                             label = { Text(p.label) },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = PrimaryIndigoSoft,
@@ -402,16 +421,27 @@ private fun CreateTaskDialog(
         confirmButton = {
             PrimaryButton(
                 text = "Assign Task",
-                enabled = title.isNotBlank() && selectedMember != null,
+                isLoading = isSubmitting,
+                enabled = !isSubmitting && title.isNotBlank() && selectedMember != null,
                 onClick = {
                     val m = selectedMember ?: return@PrimaryButton
-                    onSave(title, description, m.userId, m.name.ifBlank { m.email }, dueDate, priority)
+                    errorText = null
+                    onSave(
+                        title,
+                        description,
+                        m.userId,
+                        m.name.ifBlank { m.email },
+                        dueDate,
+                        priority,
+                        onDismiss,
+                        { err -> errorText = err }
+                    )
                 },
                 testTag = "save_task_button"
             )
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel", color = SecondaryText) }
+            TextButton(onClick = onDismiss, enabled = !isSubmitting) { Text("Cancel", color = SecondaryText) }
         }
     )
 }
