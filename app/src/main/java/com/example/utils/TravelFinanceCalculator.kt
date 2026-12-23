@@ -100,10 +100,10 @@ object TravelFinanceCalculator {
                     uid to raw
                 }
                 val totalPct = pcts.sumOf { it.second }
-                if (abs(totalPct - 100.0) > 0.01) {
+                if (abs(totalPct - 100.0) > 0.1 + 1e-9) {
                     return Result.failure(
                         IllegalArgumentException(
-                            "Percentages must add up to 100% (currently ${String.format(java.util.Locale.US, "%.2f", totalPct)}%)."
+                            "Percentages must add up to between 99.9% and 100.1% (currently ${String.format(java.util.Locale.US, "%.2f", totalPct)}%)."
                         )
                     )
                 }
@@ -247,6 +247,60 @@ object TravelFinanceCalculator {
                 netBalance = if (abs(netP) <= 1L) 0.0 else fromPaise(netP)
             )
         }.sortedByDescending { it.netBalance }
+    }
+
+    data class LeaveGroupEligibility(
+        val netBalance: Double,
+        val hasNonZeroBalance: Boolean,
+        val pendingExpenseCount: Int,
+        val pendingSettlementCount: Int
+    ) {
+        val canLeave: Boolean
+            get() = !hasNonZeroBalance && pendingExpenseCount == 0 && pendingSettlementCount == 0
+
+        fun blockingReasons(currency: String = Formatters.DEFAULT_CURRENCY_CODE): List<String> = buildList {
+            if (hasNonZeroBalance) {
+                add("Your balance must be ₹0.00 (currently ${Formatters.formatCurrency(netBalance, currency)}).")
+            }
+            if (pendingExpenseCount > 0) {
+                val label = if (pendingExpenseCount == 1) "1 pending expense" else "$pendingExpenseCount pending expenses"
+                add("You are the payer or a participant in $label.")
+            }
+            if (pendingSettlementCount > 0) {
+                val label = if (pendingSettlementCount == 1) "1 pending settlement" else "$pendingSettlementCount pending settlements"
+                add("You are part of $label.")
+            }
+        }
+    }
+
+    fun evaluateLeaveGroupEligibility(
+        userId: String,
+        balances: List<MemberBalance>,
+        expenses: List<Expense>,
+        settlements: List<Settlement>
+    ): LeaveGroupEligibility {
+        val netBalance = balances.firstOrNull { it.userId == userId }?.netBalance ?: 0.0
+        val hasNonZero = abs(toPaise(netBalance)) > 1L
+        val pendingExpenses = expenses.count { exp ->
+            exp.parsedStatus == ExpenseStatus.PENDING && (
+                exp.paidById == userId ||
+                    userId in exp.splitBetween ||
+                    userId in exp.splitShares.keys
+                )
+        }
+        val pendingSettlements = settlements.count { s ->
+            !s.isCompleted && (
+                s.fromUserId == userId ||
+                    s.toUserId == userId ||
+                    s.createdByUid == userId
+                )
+        }
+        return LeaveGroupEligibility(
+            netBalance = netBalance,
+            hasNonZeroBalance = hasNonZero,
+            pendingExpenseCount = pendingExpenses,
+            pendingSettlementCount = pendingSettlements
+        )
     }
 
     fun computeSettlementSuggestions(

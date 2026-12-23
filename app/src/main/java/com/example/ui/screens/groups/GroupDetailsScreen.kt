@@ -137,6 +137,7 @@ import com.example.ui.theme.SurfaceSubtle
 import com.example.ui.theme.WarningAmber
 import com.example.ui.theme.WarningSoft
 import com.example.utils.Formatters
+import com.example.utils.TravelFinanceCalculator
 import com.example.viewmodel.GroupDetailUiState
 
 enum class GroupSectionTab(val label: String, val usesLazyLayout: Boolean = false) {
@@ -169,6 +170,7 @@ data class GroupDetailActions(
     val onTransferOwnership: (String, () -> Unit, (String) -> Unit) -> Unit = { _, _, _ -> },
     val onDeleteGroup: (String, () -> Unit, (String) -> Unit) -> Unit = { _, _, _ -> },
     val onToggleAutoApprove: (Boolean) -> Unit,
+    val onPendingReceiptDraftChange: (ReceiptAttachmentDraft?) -> Unit = {},
     val onAddExpense: (String, Double, ExpenseCategory, String, List<String>, SplitType, Map<String, Double>, ReceiptAttachmentDraft?, () -> Unit, (String) -> Unit) -> Unit,
     val onUpdateExpense: (String, String, Double, ExpenseCategory, String, List<String>, SplitType, Map<String, Double>, () -> Unit, (String) -> Unit) -> Unit = { _, _, _, _, _, _, _, _, _, _ -> },
     val onDeleteExpense: (Expense, () -> Unit, (String) -> Unit) -> Unit = { _, _, _ -> },
@@ -377,6 +379,8 @@ fun GroupDetailsScreen(
                         GroupSectionTab.MEMBERS -> GroupMembersSection(
                             members = uiState.members,
                             balances = uiState.balances,
+                            expenses = uiState.expenses,
+                            settlements = uiState.settlements,
                             currency = uiState.group?.currency ?: Formatters.DEFAULT_CURRENCY_CODE,
                             currentUserId = currentUserId,
                             currentUserRole = uiState.currentUserRole,
@@ -428,6 +432,8 @@ fun GroupDetailsScreen(
                             isLoadingReceipt = uiState.isLoadingReceipt,
                             activeCommentsExpense = uiState.activeCommentsExpense,
                             activeExpenseComments = uiState.activeExpenseComments,
+                            pendingReceiptDraft = uiState.pendingReceiptDraft,
+                            onPendingReceiptDraftChange = actions.onPendingReceiptDraftChange,
                             onAddExpense = actions.onAddExpense,
                             onUpdateExpense = actions.onUpdateExpense,
                             onDeleteExpense = actions.onDeleteExpense,
@@ -1038,6 +1044,8 @@ private fun PermissionLine(label: String, granted: Boolean) {
 private fun GroupMembersSection(
     members: List<GroupMember>,
     balances: List<com.example.data.models.MemberBalance>,
+    expenses: List<Expense>,
+    settlements: List<com.example.data.models.Settlement>,
     currency: String,
     currentUserId: String,
     currentUserRole: GroupRole,
@@ -1243,8 +1251,15 @@ private fun GroupMembersSection(
     }
 
     if (showLeaveDialog) {
-        val myBalance = balances.firstOrNull { it.userId == currentUserId }?.netBalance ?: 0.0
-        val canLeave = kotlin.math.abs(myBalance) <= 0.01
+        val eligibility = remember(currentUserId, balances, expenses, settlements) {
+            TravelFinanceCalculator.evaluateLeaveGroupEligibility(
+                userId = currentUserId,
+                balances = balances,
+                expenses = expenses,
+                settlements = settlements
+            )
+        }
+        val reasons = eligibility.blockingReasons(currency)
         AlertDialog(
             onDismissRequest = { if (!isBusy) showLeaveDialog = false },
             properties = DialogProperties(
@@ -1258,16 +1273,28 @@ private fun GroupMembersSection(
                     if (leaveError != null) {
                         ErrorBanner(message = leaveError!!, onDismiss = { leaveError = null })
                     }
-                    if (canLeave) {
+                    if (eligibility.canLeave) {
                         Text(
-                            text = "Your balance is settled (₹0.00). Leave this travel group?",
+                            text = "Your balance is settled (₹0.00) with no pending expenses or settlements. Leave this travel group?",
                             color = SecondaryText
                         )
                     } else {
                         Text(
-                            text = "Your balance must be ₹0.00 before leaving. Current balance: ${Formatters.formatCurrency(myBalance, currency)}. Please settle up first.",
+                            text = "You cannot leave this group yet:",
                             color = DangerRed,
                             style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold)
+                        )
+                        reasons.forEach { reason ->
+                            Text(
+                                text = "• $reason",
+                                color = DangerRed,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        Text(
+                            text = "Wait for pending items to be resolved or cancel your pending settlements first.",
+                            color = SecondaryText,
+                            style = MaterialTheme.typography.labelSmall
                         )
                     }
                 }
@@ -1276,7 +1303,7 @@ private fun GroupMembersSection(
                 PrimaryButton(
                     text = "Leave Group",
                     isLoading = isBusy,
-                    enabled = !isBusy && canLeave,
+                    enabled = !isBusy && eligibility.canLeave,
                     onClick = {
                         leaveError = null
                         onLeaveGroup(

@@ -605,39 +605,57 @@ class FirebaseTravelRepository(
             }
 
             val groupRef = db.collection("groups").document(groupId)
-            // Add current user to memberUids (allowed by Action 3 in rules even if not yet a member)
-            // If already a member, skip the join update gracefully
+            val memberDocRef = groupRef.collection("members").document(uid)
             val existingGroupTry = runCatching { groupRef.get().await() }.getOrNull()
             val alreadyMember = existingGroupTry?.exists() == true &&
                 ((existingGroupTry.get("memberUids") as? List<*>)?.contains(uid) == true)
 
+            var createdMemberDoc = false
             if (!alreadyMember) {
-                groupRef.update(
+                val batch = db.batch()
+                batch.update(
+                    groupRef,
                     mapOf(
                         "memberUids" to FieldValue.arrayUnion(uid),
-                        "lastJoinCode" to code,
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
-                ).await()
-            }
-
-            val groupSnap = groupRef.get().await()
-            val group = FirestoreDocumentMappers.toTravelGroup(groupSnap, uid)
-
-            // Create member profile doc if not already present
-            val memberDocRef = groupRef.collection("members").document(uid)
-            val memberSnap = memberDocRef.get().await()
-            if (!memberSnap.exists()) {
+                )
                 val memberPayload = mapOf<String, Any?>(
                     "userId" to uid,
                     "name" to profile.name,
                     "email" to profile.email,
                     "avatarUrl" to profile.avatarUrl,
-                    "role" to if (group.adminUid == uid) "admin" else "member",
+                    "joinCode" to code,
+                    "role" to "member",
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 ).filterValues { it != null }
-                memberDocRef.set(memberPayload).await()
+                batch.set(memberDocRef, memberPayload)
+                batch.commit().await()
+                createdMemberDoc = true
+            } else {
+                val memberSnap = memberDocRef.get().await()
+                if (!memberSnap.exists()) {
+                    val isAdmin = existingGroupTry?.getString("adminUid") == uid
+                    val memberPayload = mapOf<String, Any?>(
+                        "userId" to uid,
+                        "name" to profile.name,
+                        "email" to profile.email,
+                        "avatarUrl" to profile.avatarUrl,
+                        "joinCode" to if (isAdmin) null else code,
+                        "role" to if (isAdmin) "admin" else "member",
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    ).filterValues { it != null }
+                    memberDocRef.set(memberPayload).await()
+                    createdMemberDoc = true
+                }
+            }
+
+            val groupSnap = groupRef.get().await()
+            val group = FirestoreDocumentMappers.toTravelGroup(groupSnap, uid)
+
+            if (createdMemberDoc) {
                 logActivity(groupId, group.name, "group", profile.name, "${profile.name} joined the trip")
                 createNotificationsForUsers(
                     recipientUids = listOf(group.adminUid),
@@ -816,12 +834,18 @@ class FirebaseTravelRepository(
             val expenses = expensesSnap.documents.map { FirestoreDocumentMappers.toExpense(it) }
             val settlementsSnap = groupRef.collection("settlements").get(Source.SERVER).await()
             val settlements = settlementsSnap.documents.map { FirestoreDocumentMappers.toSettlement(it) }
-            val myBalance = TravelFinanceCalculator.computeBalances(members, expenses, settlements)
-                .firstOrNull { it.userId == uid }?.netBalance ?: 0.0
-            if (abs(TravelFinanceCalculator.toPaise(myBalance)) > 1L) {
+            val balances = TravelFinanceCalculator.computeBalances(members, expenses, settlements)
+            val eligibility = TravelFinanceCalculator.evaluateLeaveGroupEligibility(
+                userId = uid,
+                balances = balances,
+                expenses = expenses,
+                settlements = settlements
+            )
+            if (!eligibility.canLeave) {
+                val currency = groupSnap.getString("currency").orEmpty().ifBlank { Formatters.DEFAULT_CURRENCY_CODE }
                 return Result.failure(
                     IllegalStateException(
-                        "Your balance must be ₹0.00 before leaving (currently ${Formatters.formatCurrency(myBalance)})."
+                        "Cannot leave group yet: " + eligibility.blockingReasons(currency).joinToString(" ")
                     )
                 )
             }

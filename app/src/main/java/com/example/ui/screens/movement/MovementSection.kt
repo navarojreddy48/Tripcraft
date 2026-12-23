@@ -38,6 +38,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -88,8 +89,13 @@ fun MovementSection(
     onOpenItinerary: () -> Unit
 ) {
     val canManage = currentUserRole.canManageItineraryAndMovement()
-    var showStartSheet by remember { mutableStateOf(false) }
-    var movementToEnd by remember { mutableStateOf<MovementRecord?>(null) }
+    var showStartSheet by rememberSaveable { mutableStateOf(false) }
+    var movementToEndId by rememberSaveable { mutableStateOf<String?>(null) }
+    val movementToEnd = remember(movementToEndId, activeMovement, history) {
+        movementToEndId?.let { id ->
+            activeMovement?.takeIf { it.id == id } ?: history.firstOrNull { it.id == id }
+        }
+    }
 
     val selectionDefaults = remember(itineraryDays, history, group?.startDate) {
         MovementItineraryPlanner.computeSelectionDefaults(
@@ -167,7 +173,7 @@ fun MovementSection(
                 canManage = canManage,
                 isOnline = isOnline,
                 isBusy = isBusy,
-                onEndClick = { movementToEnd = activeMovement }
+                onEndClick = { movementToEndId = activeMovement.id }
             )
         } else if (!selectionDefaults.hasAnyItinerary) {
             EmptyStateCard(
@@ -243,10 +249,10 @@ fun MovementSection(
             movement = endingMovement,
             resolvedDest = resolved,
             isBusy = isBusy,
-            onDismiss = { movementToEnd = null },
+            onDismiss = { movementToEndId = null },
             onConfirmEnd = { markCompleted ->
                 onEndMovement(endingMovement.id, markCompleted)
-                movementToEnd = null
+                movementToEndId = null
             }
         )
     }
@@ -533,7 +539,7 @@ private fun EndMovementConfirmationDialog(
     onConfirmEnd: (Boolean) -> Unit
 ) {
     // Explicit opt-in only — never auto-mark an itinerary item as completed without user confirmation
-    var markDestinationCompleted by remember(movement.id) { mutableStateOf(false) }
+    var markDestinationCompleted by rememberSaveable(movement.id) { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,

@@ -108,6 +108,7 @@ data class GroupDetailUiState(
     val activeReceipt: ExpenseReceipt? = null,
     val activeReceiptExpense: Expense? = null,
     val isLoadingReceipt: Boolean = false,
+    val pendingReceiptDraft: ReceiptAttachmentDraft? = null,
     val activeCommentsExpense: Expense? = null,
     val activeExpenseComments: List<ExpenseComment> = emptyList(),
     val isOnline: Boolean = true,
@@ -893,6 +894,7 @@ class GroupDetailViewModel(
                     it.copy(
                         isBusy = false,
                         isSubmittingExpense = false,
+                        pendingReceiptDraft = null,
                         successMessage = FirestoreWriteHelper.successMessage(
                             "Expense submitted (${Formatters.formatCurrency(exp.amount)} • ${exp.parsedStatus.label}).",
                             it.isOnline
@@ -906,6 +908,14 @@ class GroupDetailViewModel(
                 onError(msg)
             }
         }
+    }
+
+    fun setPendingReceiptDraft(draft: ReceiptAttachmentDraft?) {
+        _uiState.update { it.copy(pendingReceiptDraft = draft) }
+    }
+
+    fun clearPendingReceiptDraft() {
+        _uiState.update { it.copy(pendingReceiptDraft = null) }
     }
 
     fun updateExpense(

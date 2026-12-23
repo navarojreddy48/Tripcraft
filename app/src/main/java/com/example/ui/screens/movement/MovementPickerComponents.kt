@@ -55,6 +55,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -306,15 +307,24 @@ fun StartMovementSheet(
         )
     }
 
-    var selectedOrigin by remember(itineraryDays, movementHistory) {
-        mutableStateOf(defaults.defaultOrigin)
+    val allStops = remember(itineraryDays) { itineraryDays.flatMap { it.items } }
+    var selectedOriginId by rememberSaveable(defaults.defaultOrigin?.id) {
+        mutableStateOf(defaults.defaultOrigin?.id)
     }
-    var selectedDestination by remember(itineraryDays, movementHistory) {
-        mutableStateOf(defaults.recommendedDestination)
+    var selectedDestinationId by rememberSaveable(defaults.recommendedDestination?.id) {
+        mutableStateOf(defaults.recommendedDestination?.id)
     }
-    var notes by remember { mutableStateOf("") }
-    var validationError by remember { mutableStateOf<String?>(null) }
-    var pickerMode by remember { mutableStateOf<StopPickerMode?>(null) }
+    val selectedOrigin = remember(selectedOriginId, allStops, defaults.defaultOrigin) {
+        allStops.firstOrNull { it.id == selectedOriginId } ?: defaults.defaultOrigin
+    }
+    val selectedDestination = remember(selectedDestinationId, allStops, defaults.recommendedDestination) {
+        if (selectedDestinationId == "__NONE__") null
+        else allStops.firstOrNull { it.id == selectedDestinationId } ?: defaults.recommendedDestination
+    }
+    var notes by rememberSaveable { mutableStateOf("") }
+    var validationError by rememberSaveable { mutableStateOf<String?>(null) }
+    var pickerModeName by rememberSaveable { mutableStateOf<String?>(null) }
+    val pickerMode = pickerModeName?.let { name -> StopPickerMode.entries.firstOrNull { it.name == name } }
 
     val recommendedForCurrentOrigin = remember(itineraryDays, selectedOrigin, defaults.currentDayNumber) {
         MovementItineraryPlanner.recommendedDestination(
@@ -420,7 +430,7 @@ fun StartMovementSheet(
                     leadingIcon = Icons.Outlined.MyLocation,
                     iconTint = SuccessGreen,
                     isRecommended = false,
-                    onClick = { pickerMode = StopPickerMode.ORIGIN },
+                    onClick = { pickerModeName = StopPickerMode.ORIGIN.name },
                     testTag = "movement_from_selector"
                 )
 
@@ -438,7 +448,7 @@ fun StartMovementSheet(
                     iconTint = PrimaryIndigo,
                     isRecommended = selectedDestination != null &&
                         selectedDestination?.id == recommendedForCurrentOrigin?.id,
-                    onClick = { pickerMode = StopPickerMode.DESTINATION },
+                    onClick = { pickerModeName = StopPickerMode.DESTINATION.name },
                     testTag = "movement_to_selector"
                 )
 
@@ -575,21 +585,21 @@ fun StartMovementSheet(
             onSelect = { chosen ->
                 validationError = null
                 if (activePicker == StopPickerMode.ORIGIN) {
-                    selectedOrigin = chosen
+                    selectedOriginId = chosen.id
                     // Prevent identical origin & destination automatically
                     if (MovementItineraryPlanner.isSameLocation(chosen, selectedDestination)) {
-                        selectedDestination = MovementItineraryPlanner.recommendedDestination(
+                        selectedDestinationId = MovementItineraryPlanner.recommendedDestination(
                             days = itineraryDays,
                             selectedOrigin = chosen,
                             currentDayNumber = defaults.currentDayNumber
-                        )
+                        )?.id ?: "__NONE__"
                     }
                 } else {
-                    selectedDestination = chosen
+                    selectedDestinationId = chosen.id
                 }
-                pickerMode = null
+                pickerModeName = null
             },
-            onDismiss = { pickerMode = null }
+            onDismiss = { pickerModeName = null }
         )
     }
 }

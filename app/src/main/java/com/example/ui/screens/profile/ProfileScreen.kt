@@ -33,7 +33,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,9 +71,9 @@ fun ProfileScreen(
     onLogout: () -> Unit,
     onClearFeedback: () -> Unit = {}
 ) {
-    var editName by remember(user?.name) { mutableStateOf(user?.name.orEmpty()) }
-    var editPhone by remember(user?.phone) { mutableStateOf(user?.phone.orEmpty()) }
-    var selectedAvatarUri by remember(user?.avatarUrl) { mutableStateOf(user?.avatarUrl) }
+    var editName by rememberSaveable(user?.name) { mutableStateOf(user?.name.orEmpty()) }
+    var editPhone by rememberSaveable(user?.phone) { mutableStateOf(user?.phone.orEmpty()) }
+    var selectedAvatarUri by rememberSaveable(user?.avatarUrl) { mutableStateOf(user?.avatarUrl) }
 
     // Google Play Policy Compliant zero-permission Android Photo Picker
     val photoPickerLauncher = rememberLauncherForActivityResult(

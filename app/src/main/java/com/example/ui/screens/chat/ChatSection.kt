@@ -8,13 +8,18 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -35,8 +40,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -74,6 +82,30 @@ fun ChatSection(
     var draft by rememberSaveable { mutableStateOf("") }
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
+    var pendingScrollToNewest by remember { mutableStateOf(false) }
+    var lastNewestMessageKey by remember { mutableStateOf<String?>(null) }
+    val isAtNewest by remember {
+        derivedStateOf {
+            listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset <= 120
+        }
+    }
+    val newestMessageKey = remember(messages) {
+        messages.firstOrNull()?.let { msg ->
+            msg.id.ifBlank { "${msg.senderId}_${msg.createdAt}_${msg.content.hashCode()}" }
+        }
+    }
+
+    LaunchedEffect(newestMessageKey) {
+        val currentKey = newestMessageKey ?: return@LaunchedEffect
+        val previousKey = lastNewestMessageKey
+        lastNewestMessageKey = currentKey
+        if (previousKey != null && currentKey != previousKey) {
+            if (pendingScrollToNewest || isAtNewest) {
+                listState.animateScrollToItem(0)
+            }
+            pendingScrollToNewest = false
+        }
+    }
 
     DisposableEffect(Unit) {
         onStartPolling()
@@ -83,6 +115,7 @@ fun ChatSection(
     val sendAction: () -> Unit = {
         val text = draft.trim()
         if (text.isNotEmpty() && !isBusy) {
+            pendingScrollToNewest = true
             onSendMessage(text)
             draft = ""
             if (messages.isNotEmpty()) {
@@ -223,9 +256,11 @@ fun ChatSection(
 
         HorizontalDivider(color = BorderSlate)
 
-        // Fixed Bottom Message Composer
+        // Fixed Bottom Message Composer (avoids double nav-bar padding in edge-to-edge mode)
         Surface(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
             color = CardBackground,
             tonalElevation = 2.dp
         ) {

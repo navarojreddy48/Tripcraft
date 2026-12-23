@@ -856,6 +856,83 @@ class TravelPlannerUnitTests {
             mapOf("u1" to 0.0, "u2" to 0.0)
         )
         assertTrue(zeroShares.isFailure)
+
+        // 33.33 x 3 = 99.99% accepted and normalized to exact total paise
+        val pct3333 = TravelFinanceCalculator.computeSplitPaise(
+            10000L,
+            listOf("u1", "u2", "u3"),
+            SplitType.PERCENTAGE,
+            mapOf("u1" to 33.33, "u2" to 33.33, "u3" to 33.33)
+        ).getOrThrow()
+        assertEquals(10000L, pct3333.values.sum())
+        assertEquals(3334L, pct3333["u1"])
+        assertEquals(3333L, pct3333["u2"])
+        assertEquals(3333L, pct3333["u3"])
+
+        // Boundary tolerance: 99.9% and 100.1% accepted; 99.89% and 100.11% rejected
+        val pctLowOk = TravelFinanceCalculator.computeSplitPaise(
+            10000L,
+            listOf("u1", "u2"),
+            SplitType.PERCENTAGE,
+            mapOf("u1" to 49.9, "u2" to 50.0)
+        ).getOrThrow()
+        assertEquals(10000L, pctLowOk.values.sum())
+
+        val pctHighOk = TravelFinanceCalculator.computeSplitPaise(
+            10000L,
+            listOf("u1", "u2"),
+            SplitType.PERCENTAGE,
+            mapOf("u1" to 50.1, "u2" to 50.0)
+        ).getOrThrow()
+        assertEquals(10000L, pctHighOk.values.sum())
+
+        assertTrue(
+            TravelFinanceCalculator.computeSplitPaise(
+                10000L,
+                listOf("u1", "u2"),
+                SplitType.PERCENTAGE,
+                mapOf("u1" to 49.89, "u2" to 50.0)
+            ).isFailure
+        )
+        assertTrue(
+            TravelFinanceCalculator.computeSplitPaise(
+                10000L,
+                listOf("u1", "u2"),
+                SplitType.PERCENTAGE,
+                mapOf("u1" to 50.11, "u2" to 50.0)
+            ).isFailure
+        )
+    }
+
+    @Test
+    fun evaluateLeaveGroupEligibility_blocksPendingExpensesAndSettlements() {
+        val zeroBalances = listOf(
+            com.example.data.models.MemberBalance(userId = "u2", name = "Bob", netBalance = 0.0)
+        )
+        assertTrue(
+            TravelFinanceCalculator.evaluateLeaveGroupEligibility("u2", zeroBalances, emptyList(), emptyList()).canLeave
+        )
+
+        val pendingPayer = listOf(
+            Expense(id = "e1", paidById = "u2", splitBetween = listOf("u1"), amount = 100.0, status = "pending")
+        )
+        val blockedByPayer = TravelFinanceCalculator.evaluateLeaveGroupEligibility("u2", zeroBalances, pendingPayer, emptyList())
+        assertFalse(blockedByPayer.canLeave)
+        assertEquals(1, blockedByPayer.pendingExpenseCount)
+
+        val pendingParticipant = listOf(
+            Expense(id = "e2", paidById = "u1", splitBetween = listOf("u1", "u2"), amount = 200.0, status = "pending")
+        )
+        val blockedByParticipant = TravelFinanceCalculator.evaluateLeaveGroupEligibility("u2", zeroBalances, pendingParticipant, emptyList())
+        assertFalse(blockedByParticipant.canLeave)
+        assertEquals(1, blockedByParticipant.pendingExpenseCount)
+
+        val pendingSettlement = listOf(
+            Settlement(id = "s1", fromUserId = "u2", toUserId = "u1", amount = 50.0, status = "pending", createdByUid = "u1")
+        )
+        val blockedBySettlement = TravelFinanceCalculator.evaluateLeaveGroupEligibility("u2", zeroBalances, emptyList(), pendingSettlement)
+        assertFalse(blockedBySettlement.canLeave)
+        assertEquals(1, blockedBySettlement.pendingSettlementCount)
     }
 
     @Test

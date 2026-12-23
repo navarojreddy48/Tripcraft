@@ -209,7 +209,7 @@ test("Group creation, invite code lookup, join flow, member roles, and query fil
   await assertSucceeds(outsiderDb.collection("inviteCodes").doc("TOKYO27").get());
   await assertFails(outsiderDb.collection("inviteCodes").get());
 
-  // Joining without lastJoinCode fails
+  // Joining without member doc (no joinCode) fails
   await assertFails(
     outsiderDb.collection("groups").doc("grp_tokyo").update({
       memberUids: [ADMIN_UID, OUTSIDER_UID],
@@ -217,57 +217,74 @@ test("Group creation, invite code lookup, join flow, member roles, and query fil
     })
   );
 
-  // Joining with wrong lastJoinCode fails
-  await assertFails(
-    outsiderDb.collection("groups").doc("grp_tokyo").update({
-      memberUids: [ADMIN_UID, OUTSIDER_UID],
-      lastJoinCode: "WRONG12",
-      updatedAt: pastDate(1000),
-    })
-  );
+  // Joining via batch with wrong joinCode fails
+  const wrongJoinBatch = outsiderDb.batch();
+  wrongJoinBatch.update(outsiderDb.collection("groups").doc("grp_tokyo"), {
+    memberUids: [ADMIN_UID, OUTSIDER_UID],
+    updatedAt: pastDate(1000),
+  });
+  wrongJoinBatch.set(outsiderDb.collection("groups").doc("grp_tokyo").collection("members").doc(OUTSIDER_UID), {
+    userId: OUTSIDER_UID,
+    name: "Dave",
+    email: "dave@example.com",
+    joinCode: "WRONG12",
+    role: "member",
+    createdAt: now,
+    updatedAt: now,
+  });
+  await assertFails(wrongJoinBatch.commit());
 
   // Joining with extra unauthorized field fails
-  await assertFails(
-    outsiderDb.collection("groups").doc("grp_tokyo").update({
-      memberUids: [ADMIN_UID, OUTSIDER_UID],
-      lastJoinCode: "TOKYO27",
-      autoApproveExpenses: true,
-      updatedAt: pastDate(1000),
-    })
-  );
+  const extraFieldBatch = outsiderDb.batch();
+  extraFieldBatch.update(outsiderDb.collection("groups").doc("grp_tokyo"), {
+    memberUids: [ADMIN_UID, OUTSIDER_UID],
+    autoApproveExpenses: true,
+    updatedAt: pastDate(1000),
+  });
+  extraFieldBatch.set(outsiderDb.collection("groups").doc("grp_tokyo").collection("members").doc(OUTSIDER_UID), {
+    userId: OUTSIDER_UID,
+    name: "Dave",
+    email: "dave@example.com",
+    joinCode: "TOKYO27",
+    role: "member",
+    createdAt: now,
+    updatedAt: now,
+  });
+  await assertFails(extraFieldBatch.commit());
 
-  // Outsider joins group with matching lastJoinCode
-  await assertSucceeds(
-    outsiderDb.collection("groups").doc("grp_tokyo").update({
-      memberUids: [ADMIN_UID, OUTSIDER_UID],
-      lastJoinCode: "TOKYO27",
-      updatedAt: pastDate(1000),
-    })
-  );
+  // Joining via batch attempting to self-assign admin role fails
+  const badRoleBatch = outsiderDb.batch();
+  badRoleBatch.update(outsiderDb.collection("groups").doc("grp_tokyo"), {
+    memberUids: [ADMIN_UID, OUTSIDER_UID],
+    updatedAt: pastDate(1000),
+  });
+  badRoleBatch.set(outsiderDb.collection("groups").doc("grp_tokyo").collection("members").doc(OUTSIDER_UID), {
+    userId: OUTSIDER_UID,
+    name: "Dave",
+    email: "dave@example.com",
+    joinCode: "TOKYO27",
+    role: "admin",
+    createdAt: now,
+    updatedAt: now,
+  });
+  await assertFails(badRoleBatch.commit());
 
-  // Newly joined user cannot self-assign admin role in members subcollection
-  await assertFails(
-    outsiderDb.collection("groups").doc("grp_tokyo").collection("members").doc(OUTSIDER_UID).set({
-      userId: OUTSIDER_UID,
-      name: "Dave",
-      email: "dave@example.com",
-      role: "admin",
-      createdAt: now,
-      updatedAt: now,
-    })
-  );
-
-  // Newly joined user creates member record as 'member'
-  await assertSucceeds(
-    outsiderDb.collection("groups").doc("grp_tokyo").collection("members").doc(OUTSIDER_UID).set({
-      userId: OUTSIDER_UID,
-      name: "Dave",
-      email: "dave@example.com",
-      role: "member",
-      createdAt: now,
-      updatedAt: now,
-    })
-  );
+  // Outsider joins group and creates 'member' doc with matching joinCode in ONE batch
+  const joinBatch = outsiderDb.batch();
+  joinBatch.update(outsiderDb.collection("groups").doc("grp_tokyo"), {
+    memberUids: [ADMIN_UID, OUTSIDER_UID],
+    updatedAt: pastDate(1000),
+  });
+  joinBatch.set(outsiderDb.collection("groups").doc("grp_tokyo").collection("members").doc(OUTSIDER_UID), {
+    userId: OUTSIDER_UID,
+    name: "Dave",
+    email: "dave@example.com",
+    joinCode: "TOKYO27",
+    role: "member",
+    createdAt: now,
+    updatedAt: now,
+  });
+  await assertSucceeds(joinBatch.commit());
 
   // Member cannot toggle autoApproveExpenses
   await assertFails(
@@ -375,21 +392,80 @@ test("Invite code reset, member removal rotation, and removed member blocked fro
   });
   await assertSucceeds(removeBatch.commit());
 
+  // Another user (outsider Dave) joins successfully using the new rotated code (AFTER22)
+  const outsiderDb = testEnv.authenticatedContext(OUTSIDER_UID).firestore();
+  const daveJoinBatch = outsiderDb.batch();
+  daveJoinBatch.update(outsiderDb.collection("groups").doc("grp_rotate"), {
+    memberUids: [ADMIN_UID, MEMBER_UID, OUTSIDER_UID],
+    updatedAt: pastDate(300),
+  });
+  daveJoinBatch.set(outsiderDb.collection("groups").doc("grp_rotate").collection("members").doc(OUTSIDER_UID), {
+    userId: OUTSIDER_UID,
+    name: "Dave New",
+    email: "dave@example.com",
+    joinCode: "AFTER22",
+    role: "member",
+    createdAt: pastDate(300),
+    updatedAt: pastDate(300),
+  });
+  await assertSucceeds(daveJoinBatch.commit());
+
+  // Removed member cannot rejoin with NO code (group update only)
+  await assertFails(
+    coAdminDb.collection("groups").doc("grp_rotate").update({
+      memberUids: [ADMIN_UID, MEMBER_UID, OUTSIDER_UID, COADMIN_UID],
+      updatedAt: pastDate(200),
+    })
+  );
+
+  // Removed member cannot rejoin with NO joinCode on member doc
+  const noCodeBatch = coAdminDb.batch();
+  noCodeBatch.update(coAdminDb.collection("groups").doc("grp_rotate"), {
+    memberUids: [ADMIN_UID, MEMBER_UID, OUTSIDER_UID, COADMIN_UID],
+    updatedAt: pastDate(200),
+  });
+  noCodeBatch.set(coAdminDb.collection("groups").doc("grp_rotate").collection("members").doc(COADMIN_UID), {
+    userId: COADMIN_UID,
+    name: "Bob CoAdmin",
+    email: "bob@example.com",
+    role: "member",
+    createdAt: pastDate(200),
+    updatedAt: pastDate(200),
+  });
+  await assertFails(noCodeBatch.commit());
+
   // Removed member cannot rejoin using the old code (RESET01) or original code (KYOTO26)
-  await assertFails(
-    coAdminDb.collection("groups").doc("grp_rotate").update({
-      memberUids: [ADMIN_UID, MEMBER_UID, COADMIN_UID],
-      lastJoinCode: "RESET01",
-      updatedAt: pastDate(200),
-    })
-  );
-  await assertFails(
-    coAdminDb.collection("groups").doc("grp_rotate").update({
-      memberUids: [ADMIN_UID, MEMBER_UID, COADMIN_UID],
-      lastJoinCode: "KYOTO26",
-      updatedAt: pastDate(200),
-    })
-  );
+  const oldResetBatch = coAdminDb.batch();
+  oldResetBatch.update(coAdminDb.collection("groups").doc("grp_rotate"), {
+    memberUids: [ADMIN_UID, MEMBER_UID, OUTSIDER_UID, COADMIN_UID],
+    updatedAt: pastDate(200),
+  });
+  oldResetBatch.set(coAdminDb.collection("groups").doc("grp_rotate").collection("members").doc(COADMIN_UID), {
+    userId: COADMIN_UID,
+    name: "Bob CoAdmin",
+    email: "bob@example.com",
+    joinCode: "RESET01",
+    role: "member",
+    createdAt: pastDate(200),
+    updatedAt: pastDate(200),
+  });
+  await assertFails(oldResetBatch.commit());
+
+  const originalCodeBatch = coAdminDb.batch();
+  originalCodeBatch.update(coAdminDb.collection("groups").doc("grp_rotate"), {
+    memberUids: [ADMIN_UID, MEMBER_UID, OUTSIDER_UID, COADMIN_UID],
+    updatedAt: pastDate(200),
+  });
+  originalCodeBatch.set(coAdminDb.collection("groups").doc("grp_rotate").collection("members").doc(COADMIN_UID), {
+    userId: COADMIN_UID,
+    name: "Bob CoAdmin",
+    email: "bob@example.com",
+    joinCode: "KYOTO26",
+    role: "member",
+    createdAt: pastDate(200),
+    updatedAt: pastDate(200),
+  });
+  await assertFails(originalCodeBatch.commit());
 });
 
 test("Group totalExpenses/pendingApprovalsCount cannot be edited by members or admin", async () => {
@@ -1598,7 +1674,6 @@ test("Group destination coordinates are optional, validated, admin-only, and blo
   await assertFails(
     outsiderDb.collection("groups").doc("grp_dest_coords").update({
       memberUids: [ADMIN_UID, COADMIN_UID, MEMBER_UID, OUTSIDER_UID],
-      lastJoinCode: "KYOTO1",
       destinationLatitude: 10.0,
       updatedAt: pastDate(200),
     })

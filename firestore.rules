@@ -197,6 +197,7 @@ service cloud.firestore {
              isValidString(data.name, 1, 80) &&
              isValidString(data.email, 0, 160) &&
              (!('avatarUrl' in data) || data.avatarUrl == null || isValidString(data.avatarUrl, 0, 1024)) &&
+             (!('joinCode' in data) || data.joinCode == null || isValidString(data.joinCode, 4, 24)) &&
              data.role in ['admin', 'co-admin', 'member'] &&
              isValidTimestamp(data.createdAt) &&
              isValidTimestamp(data.updatedAt);
@@ -539,7 +540,7 @@ service cloud.firestore {
                              'adminUid', 'coAdminUids', 'inviteCode', 'updatedAt'
                            ])
                          ) ||
-                         // Action 3: Join group via valid invite code (must match existing inviteCode)
+                         // Action 3: Join group via valid invite code verified on member doc in same batch
                          (
                            !(request.auth.uid in existing().memberUids) &&
                            request.auth.uid in incoming().memberUids &&
@@ -547,8 +548,10 @@ service cloud.firestore {
                            incoming().memberUids.hasAll(existing().memberUids) &&
                            incoming().adminUid == existing().adminUid &&
                            incoming().inviteCode == existing().inviteCode &&
-                           incoming().lastJoinCode == existing().inviteCode &&
-                           incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'lastJoinCode', 'updatedAt'])
+                           !exists(/databases/$(database)/documents/groups/$(groupId)/members/$(request.auth.uid)) &&
+                           existsAfter(/databases/$(database)/documents/groups/$(groupId)/members/$(request.auth.uid)) &&
+                           getAfter(/databases/$(database)/documents/groups/$(groupId)/members/$(request.auth.uid)).data.joinCode == existing().inviteCode &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt'])
                          ) ||
                          // Action 4: Non-admin member leaves the group
                          (
@@ -575,11 +578,17 @@ service cloud.firestore {
                          isValidId(memberUid) &&
                          incoming().userId == memberUid &&
                          incoming().keys().hasAll(['userId', 'name', 'email', 'role', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['userId', 'name', 'email', 'avatarUrl', 'role', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'name', 'email', 'avatarUrl', 'joinCode', 'role', 'createdAt', 'updatedAt']) &&
                          isValidGroupMember(incoming()) &&
                          isGroupMemberAfter(groupId) && (
                            (request.auth.uid == memberUid && isGroupAdminAfter(groupId) && incoming().role == 'admin') ||
-                           (request.auth.uid == memberUid && !isGroupAdminAfter(groupId) && incoming().role == 'member')
+                           (
+                             request.auth.uid == memberUid &&
+                             !isGroupAdminAfter(groupId) &&
+                             incoming().role == 'member' &&
+                             'joinCode' in incoming() &&
+                             incoming().joinCode == groupDoc(groupId).inviteCode
+                           )
                          );
 
         allow update: if isSignedIn() &&

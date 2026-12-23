@@ -1,6 +1,6 @@
 {
   "name": "Travel Planner",
-  "description": "Native Android group travel planner with Flask REST API sync, smart day-wise itineraries, expense splitting and verification, settlements, movement tracking, analytics, chat, and polls.",
+  "description": "Native Android group travel planner with cloud sync, smart day-wise itineraries, expense splitting and verification, settlements, movement tracking, analytics, chat, and polls.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

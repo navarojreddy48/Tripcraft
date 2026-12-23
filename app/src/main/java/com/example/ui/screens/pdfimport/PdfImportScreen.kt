@@ -61,6 +61,7 @@ import com.example.data.models.PdfImportSuccessSummary
 import com.example.ui.components.BadgeTone
 import com.example.ui.components.ErrorBanner
 import com.example.ui.components.MetricSummaryTile
+import com.example.ui.components.PlaceSearchPickerDialog
 import com.example.ui.components.PrimaryButton
 import com.example.ui.components.SecondaryButton
 import com.example.ui.components.SectionHeader
@@ -233,6 +234,18 @@ fun PdfImportScreen(
             onToggleTransferBudget = viewModel::setTransferEstimatedBudget,
             onDismiss = viewModel::dismissConfirmDialog,
             onConfirm = viewModel::confirmAndExecuteImport
+        )
+    }
+
+    if (uiState.showDestinationPickerForPinning) {
+        PlaceSearchPickerDialog(
+            title = "Choose Trip Destination",
+            initialQuery = uiState.extractedPlan?.destination.orEmpty(),
+            onSearch = viewModel::searchPlacesForPdf,
+            onDismiss = viewModel::dismissDestinationPickerForPinning,
+            onPlaceSelected = { place ->
+                viewModel.confirmDestinationForPinning(place)
+            }
         )
     }
 }

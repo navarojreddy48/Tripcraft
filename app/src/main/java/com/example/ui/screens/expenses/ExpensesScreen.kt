@@ -240,6 +240,8 @@ fun GroupExpensesSection(
     isLoadingReceipt: Boolean,
     activeCommentsExpense: Expense?,
     activeExpenseComments: List<ExpenseComment>,
+    pendingReceiptDraft: ReceiptAttachmentDraft? = null,
+    onPendingReceiptDraftChange: (ReceiptAttachmentDraft?) -> Unit = {},
     onAddExpense: (String, Double, ExpenseCategory, String, List<String>, SplitType, Map<String, Double>, ReceiptAttachmentDraft?, () -> Unit, (String) -> Unit) -> Unit,
     onUpdateExpense: (String, String, Double, ExpenseCategory, String, List<String>, SplitType, Map<String, Double>, () -> Unit, (String) -> Unit) -> Unit = { _, _, _, _, _, _, _, _, _, _ -> },
     onDeleteExpense: (Expense, () -> Unit, (String) -> Unit) -> Unit = { _, _, _ -> },
@@ -503,8 +505,13 @@ fun GroupExpensesSection(
             members = members,
             defaultPayerId = currentUserId.ifBlank { members.firstOrNull()?.userId.orEmpty() },
             existingExpense = null,
+            receiptDraft = pendingReceiptDraft,
+            onReceiptDraftChange = onPendingReceiptDraftChange,
             isSubmitting = isSubmittingExpense,
-            onDismiss = { showAddDialog = false },
+            onDismiss = {
+                onPendingReceiptDraftChange(null)
+                showAddDialog = false
+            },
             onSubmit = { desc, amount, category, payerId, splitIds, splitType, splitInputs, draft, onSuccess, onError ->
                 onAddExpense(desc, amount, category, payerId, splitIds, splitType, splitInputs, draft, onSuccess, onError)
             }
@@ -851,6 +858,8 @@ fun AddExpenseDialog(
     members: List<GroupMember>,
     defaultPayerId: String,
     existingExpense: Expense? = null,
+    receiptDraft: ReceiptAttachmentDraft? = null,
+    onReceiptDraftChange: (ReceiptAttachmentDraft?) -> Unit = {},
     isSubmitting: Boolean,
     onDismiss: () -> Unit,
     onSubmit: (String, Double, ExpenseCategory, String, List<String>, SplitType, Map<String, Double>, ReceiptAttachmentDraft?, () -> Unit, (String) -> Unit) -> Unit
@@ -900,7 +909,7 @@ fun AddExpenseDialog(
             else -> emptyMap()
         }
         src.entries.joinToString("|") { (k, v) ->
-            val formatted = if (v % 1.0 == 0.0) v.toLong().toString() else String.format(java.util.Locale.US, "%.2f", v)
+            val formatted = java.math.BigDecimal.valueOf(v).stripTrailingZeros().toPlainString()
             "$k=$formatted"
         }
     }
@@ -921,8 +930,20 @@ fun AddExpenseDialog(
         updated[uid] = value
         splitInputsEncoded = updated.entries.joinToString("|") { "${it.key}=${it.value}" }
     }
+    val prefillSharesDefaults: (List<String>) -> Unit = { participantIds ->
+        val updated = splitInputStrings.toMutableMap()
+        var changed = false
+        participantIds.forEach { uid ->
+            if (updated[uid].isNullOrBlank()) {
+                updated[uid] = "1"
+                changed = true
+            }
+        }
+        if (changed) {
+            splitInputsEncoded = updated.entries.joinToString("|") { "${it.key}=${it.value}" }
+        }
+    }
 
-    var receiptDraft by remember { mutableStateOf<ReceiptAttachmentDraft?>(null) }
     var isProcessingReceipt by remember { mutableStateOf(false) }
     var errorText by rememberSaveable(formKey) { mutableStateOf<String?>(null) }
 
@@ -934,7 +955,7 @@ fun AddExpenseDialog(
                 val result = ReceiptFileHelper.readReceiptFromUriAsync(context, uri)
                 isProcessingReceipt = false
                 result.onSuccess { draft ->
-                    receiptDraft = draft
+                    onReceiptDraftChange(draft)
                     errorText = null
                 }.onFailure { err ->
                     errorText = err.message ?: "Could not attach receipt."
@@ -954,14 +975,37 @@ fun AddExpenseDialog(
 
     val parsedAmount = amountText.toDoubleOrNull() ?: 0.0
     val amountPaise = TravelFinanceCalculator.toPaise(parsedAmount)
-    val parsedSplitInputs = remember(splitInputStrings, selectedSplitIds) {
-        selectedSplitIds.associateWith { uid -> splitInputStrings[uid]?.toDoubleOrNull() ?: 0.0 }
+    val blankSplitInputCount = remember(splitInputStrings, selectedSplitIds, selectedSplitType) {
+        if (selectedSplitType == SplitType.EQUAL) 0
+        else selectedSplitIds.count { uid -> splitInputStrings[uid].isNullOrBlank() }
     }
-    val liveSplitResult = remember(amountPaise, selectedSplitIds, selectedSplitType, parsedSplitInputs) {
-        if (amountPaise > 0L && selectedSplitIds.isNotEmpty()) {
-            TravelFinanceCalculator.computeSplitPaise(amountPaise, selectedSplitIds, selectedSplitType, parsedSplitInputs)
-        } else {
-            null
+    val invalidSplitInputCount = remember(splitInputStrings, selectedSplitIds, selectedSplitType) {
+        if (selectedSplitType == SplitType.EQUAL) 0
+        else selectedSplitIds.count { uid ->
+            val raw = splitInputStrings[uid].orEmpty().trim()
+            raw.isNotEmpty() && raw.toDoubleOrNull()?.let { !it.isFinite() } != false
+        }
+    }
+    val parsedSplitInputs = remember(splitInputStrings, selectedSplitIds) {
+        selectedSplitIds.associateWith { uid -> splitInputStrings[uid]?.trim()?.toDoubleOrNull() ?: 0.0 }
+    }
+    val liveSplitResult = remember(
+        amountPaise,
+        selectedSplitIds,
+        selectedSplitType,
+        parsedSplitInputs,
+        blankSplitInputCount,
+        invalidSplitInputCount
+    ) {
+        when {
+            amountPaise <= 0L || selectedSplitIds.isEmpty() -> null
+            blankSplitInputCount > 0 -> Result.failure(
+                IllegalArgumentException("Enter a value for every selected member (use 0 to exclude).")
+            )
+            invalidSplitInputCount > 0 -> Result.failure(
+                IllegalArgumentException("Enter valid numeric values for every selected member.")
+            )
+            else -> TravelFinanceCalculator.computeSplitPaise(amountPaise, selectedSplitIds, selectedSplitType, parsedSplitInputs)
         }
     }
     val isLocked = isSubmitting || isProcessingReceipt
@@ -1063,7 +1107,7 @@ fun AddExpenseDialog(
                                     )
                                 }
                                 IconButton(
-                                    onClick = { if (!isLocked) receiptDraft = null },
+                                    onClick = { if (!isLocked) onReceiptDraftChange(null) },
                                     enabled = !isLocked
                                 ) {
                                     Icon(
@@ -1158,6 +1202,9 @@ fun AddExpenseDialog(
                                 selected = selectedSplitType == type,
                                 onClick = {
                                     splitTypeName = type.name
+                                    if (type == SplitType.SHARES) {
+                                        prefillSharesDefaults(selectedSplitIds)
+                                    }
                                     errorText = null
                                 },
                                 label = { Text(type.label) },
@@ -1186,6 +1233,9 @@ fun AddExpenseDialog(
                             val updated = selectedSplitIds.toMutableList()
                             if (isChecked && member.userId !in updated) {
                                 updated.add(member.userId)
+                                if (selectedSplitType == SplitType.SHARES) {
+                                    prefillSharesDefaults(listOf(member.userId))
+                                }
                             } else if (!isChecked) {
                                 updated.remove(member.userId)
                             }
@@ -1220,7 +1270,7 @@ fun AddExpenseDialog(
                                     value = splitInputStrings[member.userId].orEmpty(),
                                     onValueChange = { setSplitInput(member.userId, it); errorText = null },
                                     label = inputHintLabel,
-                                    placeholder = if (selectedSplitType == SplitType.SHARES) "1" else "0",
+                                    placeholder = "0",
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                     modifier = Modifier.width(104.dp),
                                     testTag = "split_input_${member.userId}"
@@ -1281,10 +1331,17 @@ fun AddExpenseDialog(
                 onClick = {
                     val splitList = if (members.isEmpty()) listOf(selectedPayerId.ifBlank { "self" }) else selectedSplitIds
                     val amt = amountText.toDoubleOrNull() ?: 0.0
+                    val hasBlankInputs = selectedSplitType != SplitType.EQUAL &&
+                        splitList.any { uid -> splitInputStrings[uid].isNullOrBlank() }
+                    val hasInvalidInputs = selectedSplitType != SplitType.EQUAL &&
+                        splitList.any { uid ->
+                            val raw = splitInputStrings[uid].orEmpty().trim()
+                            raw.isNotEmpty() && raw.toDoubleOrNull()?.let { !it.isFinite() } != false
+                        }
                     val inputs = if (selectedSplitType == SplitType.EQUAL) emptyMap() else splitList.associateWith { uid ->
-                        splitInputStrings[uid]?.toDoubleOrNull() ?: 0.0
+                        splitInputStrings[uid]?.trim()?.toDoubleOrNull() ?: 0.0
                     }
-                    val splitValidation = if (amt > 0.0 && splitList.isNotEmpty()) {
+                    val splitValidation = if (amt > 0.0 && splitList.isNotEmpty() && !hasBlankInputs && !hasInvalidInputs) {
                         TravelFinanceCalculator.computeSplitPaise(
                             amountPaise = TravelFinanceCalculator.toPaise(amt),
                             participants = splitList,
@@ -1296,6 +1353,8 @@ fun AddExpenseDialog(
                         description.isBlank() -> errorText = "Enter an expense description."
                         !ValidationUtils.isValidAmount(amountText) -> errorText = "Enter a valid ₹ amount greater than 0."
                         splitList.isEmpty() -> errorText = "Select at least one member to split this expense."
+                        hasBlankInputs -> errorText = "Enter a value for every selected member (use 0 to exclude)."
+                        hasInvalidInputs -> errorText = "Enter valid numeric values for every selected member."
                         splitValidation?.isFailure == true -> errorText = splitValidation.exceptionOrNull()?.message ?: "Check split values."
                         else -> {
                             errorText = null

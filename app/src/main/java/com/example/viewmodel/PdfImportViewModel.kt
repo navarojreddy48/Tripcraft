@@ -71,6 +71,8 @@ data class PdfImportUiState(
     val isGeocodingAll: Boolean = false,
     val geocodingActivityId: String? = null,
     val geocodingStatusMessage: String? = null,
+    val showDestinationPickerForPinning: Boolean = false,
+    val pendingPinTargetActivityKey: String? = null,
     val showConfirmDialog: Boolean = false,
     val isCheckingExistingItinerary: Boolean = false,
     val existingGroupItinerary: List<ItineraryItem> = emptyList(),
@@ -799,26 +801,75 @@ class PdfImportViewModel(
 
     fun searchPlacesForPdf(query: String, onResult: (Result<List<GeocodedLocation>>) -> Unit) {
         viewModelScope.launch {
-            val plan = _uiState.value.extractedPlan
-            val destLat = plan?.destinationLatitude
-            val destLon = plan?.destinationLongitude
+            val biasCenter = resolveDestinationBiasCenter(_uiState.value)
             val res = weatherService.searchPlaces(
                 query = query,
-                biasLatitude = destLat,
-                biasLongitude = destLon
+                biasLatitude = biasCenter?.first,
+                biasLongitude = biasCenter?.second
             )
             onResult(res)
         }
     }
 
-    private suspend fun resolveDestinationBiasCenter(plan: ExtractedTravelPlan): Pair<Double, Double>? {
-        if (plan.hasDestinationCoordinates) {
+    private fun resolveDestinationBiasCenter(state: PdfImportUiState): Pair<Double, Double>? {
+        if (state.targetMode == ImportTargetMode.EXISTING_GROUP) {
+            val targetGroup = state.userGroups.firstOrNull { it.id == state.selectedGroupId }
+            if (targetGroup != null && targetGroup.hasDestinationCoordinates) {
+                return targetGroup.destinationLatitude!! to targetGroup.destinationLongitude!!
+            }
+        }
+        val plan = state.extractedPlan
+        if (plan != null && plan.hasDestinationCoordinates) {
             return plan.destinationLatitude!! to plan.destinationLongitude!!
         }
-        val destHint = plan.destination?.trim().orEmpty()
-        if (destHint.isBlank()) return null
-        val match = weatherService.searchPlaces(destHint).getOrNull()?.firstOrNull() ?: return null
-        return match.latitude to match.longitude
+        return null
+    }
+
+    private fun resolveDestinationHint(state: PdfImportUiState): String {
+        if (state.targetMode == ImportTargetMode.EXISTING_GROUP) {
+            val targetGroup = state.userGroups.firstOrNull { it.id == state.selectedGroupId }
+            if (targetGroup != null && targetGroup.destination.isNotBlank()) {
+                return targetGroup.destination.trim()
+            }
+        }
+        return state.extractedPlan?.destination.orEmpty().trim()
+    }
+
+    fun dismissDestinationPickerForPinning() {
+        _uiState.update {
+            it.copy(
+                showDestinationPickerForPinning = false,
+                pendingPinTargetActivityKey = null
+            )
+        }
+    }
+
+    fun confirmDestinationForPinning(place: GeocodedLocation) {
+        val pendingKey = _uiState.value.pendingPinTargetActivityKey
+        updatePlan { current ->
+            current.copy(
+                destination = place.displayName,
+                destinationLatitude = place.latitude,
+                destinationLongitude = place.longitude
+            )
+        }
+        _uiState.update {
+            it.copy(
+                showDestinationPickerForPinning = false,
+                pendingPinTargetActivityKey = null,
+                geocodingStatusMessage = "Destination set to ${place.displayName}."
+            )
+        }
+        if (pendingKey == "ALL") {
+            resolveLocationsToCoordinates()
+        } else if (!pendingKey.isNullOrBlank()) {
+            val parts = pendingKey.split(":", limit = 2)
+            val dayNum = parts.getOrNull(0)?.toIntOrNull()
+            val actId = parts.getOrNull(1)
+            if (dayNum != null && !actId.isNullOrBlank()) {
+                resolveSingleActivityCoordinate(dayNum, actId)
+            }
+        }
     }
 
     private suspend fun lookupBiasedStopCandidate(
@@ -848,16 +899,28 @@ class PdfImportViewModel(
     }
 
     fun resolveSingleActivityCoordinate(dayNumber: Int, activityId: String) {
-        val plan = _uiState.value.extractedPlan ?: return
+        val state = _uiState.value
+        val plan = state.extractedPlan ?: return
         val act = plan.days.firstOrNull { it.dayNumber == dayNumber }
             ?.activities?.firstOrNull { it.id == activityId } ?: return
         val rawLoc = act.location.ifBlank { act.name }.trim()
         if (rawLoc.isBlank()) return
 
+        val biasCenter = resolveDestinationBiasCenter(state)
+        if (biasCenter == null) {
+            _uiState.update {
+                it.copy(
+                    showDestinationPickerForPinning = true,
+                    pendingPinTargetActivityKey = "$dayNumber:$activityId",
+                    geocodingStatusMessage = "Choose the trip destination first before pinning stops."
+                )
+            }
+            return
+        }
+
         viewModelScope.launch {
             _uiState.update { it.copy(geocodingActivityId = activityId, geocodingStatusMessage = null) }
-            val destHint = plan.destination.orEmpty().trim()
-            val biasCenter = resolveDestinationBiasCenter(plan)
+            val destHint = resolveDestinationHint(state)
             val (geo, exceedsLimit) = lookupBiasedStopCandidate(rawLoc, destHint, biasCenter)
 
             if (geo != null) {
@@ -927,8 +990,20 @@ class PdfImportViewModel(
      * from the destination.
      */
     fun resolveLocationsToCoordinates() {
-        val plan = _uiState.value.extractedPlan ?: return
-        if (_uiState.value.isGeocodingAll) return
+        val state = _uiState.value
+        val plan = state.extractedPlan ?: return
+        if (state.isGeocodingAll) return
+        val biasCenter = resolveDestinationBiasCenter(state)
+        if (biasCenter == null) {
+            _uiState.update {
+                it.copy(
+                    showDestinationPickerForPinning = true,
+                    pendingPinTargetActivityKey = "ALL",
+                    geocodingStatusMessage = "Choose the trip destination first before pinning stops."
+                )
+            }
+            return
+        }
         viewModelScope.launch {
             _uiState.update {
                 it.copy(isGeocodingAll = true, geocodingStatusMessage = "Resolving map pins near trip destination...")
@@ -936,8 +1011,7 @@ class PdfImportViewModel(
             var resolvedCount = 0
             var needsReviewCount = 0
             var unresolvedCount = 0
-            val destHint = plan.destination.orEmpty().trim()
-            val biasCenter = resolveDestinationBiasCenter(plan)
+            val destHint = resolveDestinationHint(state)
 
             val updatedDays = plan.days.map { day ->
                 val updatedActivities = day.activities.map { act ->

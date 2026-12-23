@@ -346,6 +346,7 @@ fun TravelPlannerAuthenticatedApp(
                                     )
                                 },
                                 onToggleAutoApprove = groupDetailViewModel::toggleAutoApproveExpenses,
+                                onPendingReceiptDraftChange = groupDetailViewModel::setPendingReceiptDraft,
                                 onAddExpense = groupDetailViewModel::addExpense,
                                 onUpdateExpense = groupDetailViewModel::updateExpense,
                                 onDeleteExpense = groupDetailViewModel::deleteExpense,
