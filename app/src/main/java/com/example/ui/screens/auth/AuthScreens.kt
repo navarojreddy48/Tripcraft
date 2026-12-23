@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.ui.components.ErrorBanner
 import com.example.ui.components.TravelCard
+import kotlinx.coroutines.delay
 import com.example.ui.theme.BorderSlate
 import com.example.ui.theme.CardBackground
 import com.example.ui.theme.MainText
@@ -328,7 +329,17 @@ private fun FeatureHighlightRow(
 }
 
 @Composable
-fun SuccessBanner(message: String, modifier: Modifier = Modifier) {
+fun SuccessBanner(
+    message: String,
+    modifier: Modifier = Modifier,
+    onDismiss: (() -> Unit)? = null
+) {
+    if (onDismiss != null) {
+        LaunchedEffect(message) {
+            delay(4_000L)
+            onDismiss()
+        }
+    }
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(14.dp),

@@ -148,35 +148,54 @@ test("Group creation, invite code lookup, join flow, member roles, and query fil
   const outsiderDb = testEnv.authenticatedContext(OUTSIDER_UID).firestore();
   const now = pastDate();
 
-  await assertSucceeds(
-    adminDb.collection("groups").doc("grp_tokyo").set({
-      name: "Tokyo Spring",
-      destination: "Tokyo",
-      description: "Cherry blossoms",
-      startDate: "2027-04-01",
-      endDate: "2027-04-07",
-      inviteCode: "TOKYO27",
-      currency: "USD",
-      adminUid: ADMIN_UID,
-      autoApproveExpenses: false,
-      memberUids: [ADMIN_UID],
-      coAdminUids: [],
-      totalExpenses: 0,
-      pendingApprovalsCount: 0,
+  const batch = adminDb.batch();
+  batch.set(adminDb.collection("groups").doc("grp_tokyo"), {
+    name: "Tokyo Spring",
+    destination: "Tokyo",
+    description: "Cherry blossoms",
+    startDate: "2027-04-01",
+    endDate: "2027-04-07",
+    inviteCode: "TOKYO27",
+    currency: "USD",
+    adminUid: ADMIN_UID,
+    autoApproveExpenses: false,
+    memberUids: [ADMIN_UID],
+    coAdminUids: [],
+    totalExpenses: 0,
+    pendingApprovalsCount: 0,
+    createdAt: now,
+    updatedAt: now,
+  });
+  batch.set(adminDb.collection("inviteCodes").doc("TOKYO27"), {
+    groupId: "grp_tokyo",
+    adminUid: ADMIN_UID,
+    createdAt: now,
+  });
+  batch.set(adminDb.collection("groups").doc("grp_tokyo").collection("members").doc(ADMIN_UID), {
+    userId: ADMIN_UID,
+    name: "Alice Admin",
+    email: "alice@example.com",
+    role: "admin",
+    createdAt: now,
+    updatedAt: now,
+  });
+  await assertSucceeds(batch.commit());
+
+  // Outsider cannot hijack an inviteCode for Alice's group
+  await assertFails(
+    outsiderDb.collection("inviteCodes").doc("FAKE999").set({
+      groupId: "grp_tokyo",
+      adminUid: OUTSIDER_UID,
       createdAt: now,
-      updatedAt: now,
     })
   );
 
-  // Admin creates their own member doc
-  await assertSucceeds(
-    adminDb.collection("groups").doc("grp_tokyo").collection("members").doc(ADMIN_UID).set({
-      userId: ADMIN_UID,
-      name: "Alice Admin",
-      email: "alice@example.com",
-      role: "admin",
+  // Admin cannot create an inviteCode that does not match the group's inviteCode
+  await assertFails(
+    adminDb.collection("inviteCodes").doc("MISMATCH").set({
+      groupId: "grp_tokyo",
+      adminUid: ADMIN_UID,
       createdAt: now,
-      updatedAt: now,
     })
   );
 
@@ -187,20 +206,41 @@ test("Group creation, invite code lookup, join flow, member roles, and query fil
   await assertFails(adminDb.collection("groups").get());
 
   // Invite code lookup works by exact ID, cannot be listed
-  await assertSucceeds(
-    adminDb.collection("inviteCodes").doc("TOKYO27").set({
-      groupId: "grp_tokyo",
-      adminUid: ADMIN_UID,
-      createdAt: now,
-    })
-  );
   await assertSucceeds(outsiderDb.collection("inviteCodes").doc("TOKYO27").get());
   await assertFails(outsiderDb.collection("inviteCodes").get());
 
-  // Outsider joins group by appending self to memberUids
+  // Joining without lastJoinCode fails
+  await assertFails(
+    outsiderDb.collection("groups").doc("grp_tokyo").update({
+      memberUids: [ADMIN_UID, OUTSIDER_UID],
+      updatedAt: pastDate(1000),
+    })
+  );
+
+  // Joining with wrong lastJoinCode fails
+  await assertFails(
+    outsiderDb.collection("groups").doc("grp_tokyo").update({
+      memberUids: [ADMIN_UID, OUTSIDER_UID],
+      lastJoinCode: "WRONG12",
+      updatedAt: pastDate(1000),
+    })
+  );
+
+  // Joining with extra unauthorized field fails
+  await assertFails(
+    outsiderDb.collection("groups").doc("grp_tokyo").update({
+      memberUids: [ADMIN_UID, OUTSIDER_UID],
+      lastJoinCode: "TOKYO27",
+      autoApproveExpenses: true,
+      updatedAt: pastDate(1000),
+    })
+  );
+
+  // Outsider joins group with matching lastJoinCode
   await assertSucceeds(
     outsiderDb.collection("groups").doc("grp_tokyo").update({
       memberUids: [ADMIN_UID, OUTSIDER_UID],
+      lastJoinCode: "TOKYO27",
       updatedAt: pastDate(1000),
     })
   );
@@ -242,6 +282,132 @@ test("Group creation, invite code lookup, join flow, member roles, and query fil
     adminDb.collection("groups").doc("grp_tokyo").collection("members").doc(OUTSIDER_UID).update({
       role: "co-admin",
       updatedAt: pastDate(400),
+    })
+  );
+});
+
+test("Invite code reset, member removal rotation, and removed member blocked from rejoining", async () => {
+  await seedGroupWithMembers("grp_rotate");
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    const now = pastDate(10000);
+    await db.collection("inviteCodes").doc("KYOTO26").set({
+      groupId: "grp_rotate",
+      adminUid: ADMIN_UID,
+      createdAt: now,
+    });
+    await db.collection("groups").doc("grp_rotate").collection("members").doc(COADMIN_UID).set({
+      userId: COADMIN_UID,
+      name: "Bob CoAdmin",
+      email: "bob@example.com",
+      role: "co-admin",
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.collection("groups").doc("grp_rotate").collection("members").doc(MEMBER_UID).set({
+      userId: MEMBER_UID,
+      name: "Charlie Member",
+      email: "charlie@example.com",
+      role: "member",
+      createdAt: now,
+      updatedAt: now,
+    });
+  });
+
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const coAdminDb = testEnv.authenticatedContext(COADMIN_UID).firestore();
+  const memberDb = testEnv.authenticatedContext(MEMBER_UID).firestore();
+  const now = pastDate();
+
+  // Co-admin and member cannot change inviteCode
+  await assertFails(
+    coAdminDb.collection("groups").doc("grp_rotate").update({
+      inviteCode: "BOBCODE",
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    memberDb.collection("groups").doc("grp_rotate").update({
+      inviteCode: "CHCODE1",
+      updatedAt: now,
+    })
+  );
+
+  // Admin resets invite code in one batch
+  const resetBatch = adminDb.batch();
+  resetBatch.update(adminDb.collection("groups").doc("grp_rotate"), {
+    inviteCode: "RESET01",
+    updatedAt: now,
+  });
+  resetBatch.delete(adminDb.collection("inviteCodes").doc("KYOTO26"));
+  resetBatch.set(adminDb.collection("inviteCodes").doc("RESET01"), {
+    groupId: "grp_rotate",
+    adminUid: ADMIN_UID,
+    createdAt: now,
+  });
+  await assertSucceeds(resetBatch.commit());
+
+  // Co-admin cannot remove a member and rotate code
+  const badRemoveBatch = coAdminDb.batch();
+  badRemoveBatch.delete(coAdminDb.collection("groups").doc("grp_rotate").collection("members").doc(MEMBER_UID));
+  badRemoveBatch.update(coAdminDb.collection("groups").doc("grp_rotate"), {
+    memberUids: [ADMIN_UID, COADMIN_UID],
+    coAdminUids: [COADMIN_UID],
+    inviteCode: "BADROT1",
+    updatedAt: pastDate(500),
+  });
+  await assertFails(badRemoveBatch.commit());
+
+  // Admin removes Bob (co-admin) and rotates invite code atomically in one batch
+  const removeBatch = adminDb.batch();
+  removeBatch.delete(adminDb.collection("groups").doc("grp_rotate").collection("members").doc(COADMIN_UID));
+  removeBatch.update(adminDb.collection("groups").doc("grp_rotate"), {
+    memberUids: [ADMIN_UID, MEMBER_UID],
+    coAdminUids: [],
+    inviteCode: "AFTER22",
+    updatedAt: pastDate(400),
+  });
+  removeBatch.delete(adminDb.collection("inviteCodes").doc("RESET01"));
+  removeBatch.set(adminDb.collection("inviteCodes").doc("AFTER22"), {
+    groupId: "grp_rotate",
+    adminUid: ADMIN_UID,
+    createdAt: pastDate(400),
+  });
+  await assertSucceeds(removeBatch.commit());
+
+  // Removed member cannot rejoin using the old code (RESET01) or original code (KYOTO26)
+  await assertFails(
+    coAdminDb.collection("groups").doc("grp_rotate").update({
+      memberUids: [ADMIN_UID, MEMBER_UID, COADMIN_UID],
+      lastJoinCode: "RESET01",
+      updatedAt: pastDate(200),
+    })
+  );
+  await assertFails(
+    coAdminDb.collection("groups").doc("grp_rotate").update({
+      memberUids: [ADMIN_UID, MEMBER_UID, COADMIN_UID],
+      lastJoinCode: "KYOTO26",
+      updatedAt: pastDate(200),
+    })
+  );
+});
+
+test("Group totalExpenses/pendingApprovalsCount cannot be edited by members or admin", async () => {
+  await seedGroupWithMembers("grp_counters");
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const memberDb = testEnv.authenticatedContext(MEMBER_UID).firestore();
+
+  await assertFails(
+    memberDb.collection("groups").doc("grp_counters").update({
+      totalExpenses: 99999,
+      pendingApprovalsCount: 5,
+      updatedAt: pastDate(1000),
+    })
+  );
+  await assertFails(
+    adminDb.collection("groups").doc("grp_counters").update({
+      totalExpenses: 100,
+      updatedAt: pastDate(1000),
     })
   );
 });
@@ -319,6 +485,126 @@ test("Expense submission, Admin/Co-admin verification, terminal lock, and outsid
   await assertFails(outsiderDb.collection("groups").doc("grp_kyoto").collection("expenses").get());
   await assertFails(outsiderDb.collection("groups").doc("grp_kyoto").collection("expenses").doc("exp_1").get());
   await assertSucceeds(memberDb.collection("groups").doc("grp_kyoto").collection("expenses").get());
+});
+
+test("Leader self-approval blocked when multiple leaders exist, allowed when sole leader", async () => {
+  await seedGroupWithMembers("grp_multi_lead", false);
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    const now = pastDate(10000);
+    await db.collection("groups").doc("grp_solo_lead").set({
+      name: "Solo Leader Trip",
+      destination: "Goa",
+      description: "",
+      startDate: "2026-12-01",
+      endDate: "2026-12-05",
+      inviteCode: "SOLO01",
+      currency: "INR",
+      adminUid: ADMIN_UID,
+      autoApproveExpenses: false,
+      memberUids: [ADMIN_UID, MEMBER_UID],
+      coAdminUids: [],
+      totalExpenses: 0,
+      pendingApprovalsCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+  });
+
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const coAdminDb = testEnv.authenticatedContext(COADMIN_UID).firestore();
+  const memberDb = testEnv.authenticatedContext(MEMBER_UID).firestore();
+  const now = pastDate();
+
+  // Co-admin creates own expense -> cannot self-approve, Admin can approve
+  await assertSucceeds(
+    coAdminDb.collection("groups").doc("grp_multi_lead").collection("expenses").doc("exp_bob").set({
+      groupId: "grp_multi_lead",
+      groupName: "Kyoto Trip",
+      description: "Bob Ramen",
+      amount: 500,
+      currency: "INR",
+      category: "Food",
+      paidById: COADMIN_UID,
+      paidByName: "Bob",
+      splitBetween: [ADMIN_UID, COADMIN_UID],
+      perPersonShare: 250,
+      status: "pending",
+      createdByUid: COADMIN_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    coAdminDb.collection("groups").doc("grp_multi_lead").collection("expenses").doc("exp_bob").update({
+      status: "approved",
+      updatedAt: pastDate(1000),
+    })
+  );
+  await assertSucceeds(
+    adminDb.collection("groups").doc("grp_multi_lead").collection("expenses").doc("exp_bob").update({
+      status: "approved",
+      updatedAt: pastDate(1000),
+    })
+  );
+
+  // Member creates expense paid by Admin -> Admin cannot approve (paidById == Admin) when co-admin exists
+  await assertSucceeds(
+    memberDb.collection("groups").doc("grp_multi_lead").collection("expenses").doc("exp_paid_admin").set({
+      groupId: "grp_multi_lead",
+      groupName: "Kyoto Trip",
+      description: "Hotel paid by Alice",
+      amount: 5000,
+      currency: "INR",
+      category: "Accommodation",
+      paidById: ADMIN_UID,
+      paidByName: "Alice",
+      splitBetween: [ADMIN_UID, COADMIN_UID, MEMBER_UID],
+      perPersonShare: 1666.67,
+      status: "pending",
+      createdByUid: MEMBER_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    adminDb.collection("groups").doc("grp_multi_lead").collection("expenses").doc("exp_paid_admin").update({
+      status: "approved",
+      updatedAt: pastDate(1000),
+    })
+  );
+  await assertSucceeds(
+    coAdminDb.collection("groups").doc("grp_multi_lead").collection("expenses").doc("exp_paid_admin").update({
+      status: "approved",
+      updatedAt: pastDate(1000),
+    })
+  );
+
+  // Sole leader CAN approve their own expense
+  await assertSucceeds(
+    adminDb.collection("groups").doc("grp_solo_lead").collection("expenses").doc("exp_solo").set({
+      groupId: "grp_solo_lead",
+      groupName: "Solo Leader Trip",
+      description: "Cab",
+      amount: 1200,
+      currency: "INR",
+      category: "Transportation",
+      paidById: ADMIN_UID,
+      paidByName: "Alice",
+      splitBetween: [ADMIN_UID, MEMBER_UID],
+      perPersonShare: 600,
+      status: "pending",
+      createdByUid: ADMIN_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    adminDb.collection("groups").doc("grp_solo_lead").collection("expenses").doc("exp_solo").update({
+      status: "approved",
+      updatedAt: pastDate(1000),
+    })
+  );
 });
 
 test("Itinerary and Movement operations restricted to Admin and Co-admin", async () => {
@@ -516,6 +802,16 @@ test("Settlement confirmation terminal lock and future timestamp rejection", asy
     })
   );
 
+  // Non-recipient leader (Co-admin) CANNOT confirm settlement meant for Admin
+  const coAdminDb = testEnv.authenticatedContext(COADMIN_UID).firestore();
+  await assertFails(
+    coAdminDb.collection("groups").doc("grp_kyoto").collection("settlements").doc("set_1").update({
+      status: "completed",
+      confirmedAt: pastDate(1000),
+      updatedAt: pastDate(1000),
+    })
+  );
+
   // Recipient (Admin) confirms once
   await assertSucceeds(
     adminDb.collection("groups").doc("grp_kyoto").collection("settlements").doc("set_1").update({
@@ -568,13 +864,14 @@ test("Chat messages, Voting Polls, and Activity Timeline security invariants", a
   );
   await assertFails(outsiderDb.collection("groups").doc("grp_kyoto").collection("messages").get());
 
-  // Polls: member creates poll, casts vote, leader closes poll, closed poll cannot accept votes
+  // Polls: member creates poll, cannot rewrite poll doc options, votes via votes/{uid}, changes vote, leader closes poll, closed poll rejects votes
   await assertSucceeds(
     memberDb.collection("groups").doc("grp_kyoto").collection("polls").doc("poll_1").set({
       groupId: "grp_kyoto",
       question: "Dinner spot?",
       status: "open",
       allowMultiple: false,
+      resultsVisibility: "always",
       createdByUid: MEMBER_UID,
       createdByName: "Charlie",
       options: [
@@ -586,7 +883,9 @@ test("Chat messages, Voting Polls, and Activity Timeline security invariants", a
       updatedAt: now,
     })
   );
-  await assertSucceeds(
+
+  // Direct overwrite of embedded options/voterUids on poll document is blocked
+  await assertFails(
     coAdminDb.collection("groups").doc("grp_kyoto").collection("polls").doc("poll_1").update({
       options: [
         { id: "opt_1", text: "Ramen", voterUids: [COADMIN_UID] },
@@ -596,6 +895,33 @@ test("Chat messages, Voting Polls, and Activity Timeline security invariants", a
       updatedAt: pastDate(1000),
     })
   );
+
+  // Voting under another user's vote document ID is blocked
+  await assertFails(
+    memberDb.collection("groups").doc("grp_kyoto").collection("polls").doc("poll_1").collection("votes").doc(COADMIN_UID).set({
+      userId: COADMIN_UID,
+      optionIds: ["opt_1"],
+      updatedAt: now,
+    })
+  );
+
+  // Co-admin casts own vote, then changes vote while poll is open
+  await assertSucceeds(
+    coAdminDb.collection("groups").doc("grp_kyoto").collection("polls").doc("poll_1").collection("votes").doc(COADMIN_UID).set({
+      userId: COADMIN_UID,
+      optionIds: ["opt_1"],
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    coAdminDb.collection("groups").doc("grp_kyoto").collection("polls").doc("poll_1").collection("votes").doc(COADMIN_UID).set({
+      userId: COADMIN_UID,
+      optionIds: ["opt_2"],
+      updatedAt: pastDate(1000),
+    })
+  );
+
+  // Leader closes poll; further votes in subcollection are rejected
   await assertSucceeds(
     coAdminDb.collection("groups").doc("grp_kyoto").collection("polls").doc("poll_1").update({
       status: "closed",
@@ -603,15 +929,32 @@ test("Chat messages, Voting Polls, and Activity Timeline security invariants", a
     })
   );
   await assertFails(
-    memberDb.collection("groups").doc("grp_kyoto").collection("polls").doc("poll_1").update({
-      options: [
-        { id: "opt_1", text: "Ramen", voterUids: [COADMIN_UID, MEMBER_UID] },
-        { id: "opt_2", text: "Sushi", voterUids: [] },
-      ],
-      voterUids: [COADMIN_UID, MEMBER_UID],
+    memberDb.collection("groups").doc("grp_kyoto").collection("polls").doc("poll_1").collection("votes").doc(MEMBER_UID).set({
+      userId: MEMBER_UID,
+      optionIds: ["opt_1"],
       updatedAt: pastDate(400),
     })
   );
+
+  // Legacy poll with embedded voterUids remains readable
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("groups").doc("grp_kyoto").collection("polls").doc("poll_legacy").set({
+      groupId: "grp_kyoto",
+      question: "Legacy Poll?",
+      status: "closed",
+      allowMultiple: false,
+      createdByUid: ADMIN_UID,
+      createdByName: "Alice",
+      options: [
+        { id: "opt_1", text: "Yes", voterUids: [ADMIN_UID] },
+        { id: "opt_2", text: "No", voterUids: [MEMBER_UID] },
+      ],
+      voterUids: [ADMIN_UID, MEMBER_UID],
+      createdAt: now,
+      updatedAt: now,
+    });
+  });
+  await assertSucceeds(memberDb.collection("groups").doc("grp_kyoto").collection("polls").doc("poll_legacy").get());
 
   // Activity timeline: append-only, cannot edit or delete
   await assertSucceeds(
@@ -627,6 +970,121 @@ test("Chat messages, Voting Polls, and Activity Timeline security invariants", a
   );
   await assertFails(
     memberDb.collection("groups").doc("grp_kyoto").collection("activities").doc("act_1").delete()
+  );
+});
+
+test("Poll resultsVisibility rules enforce always, after_vote, and after_close", async () => {
+  await seedGroupWithMembers("grp_vis");
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const memberDb = testEnv.authenticatedContext(MEMBER_UID).firestore();
+  const now = pastDate();
+
+  // after_vote poll
+  await assertSucceeds(
+    adminDb.collection("groups").doc("grp_vis").collection("polls").doc("p_after_vote").set({
+      groupId: "grp_vis",
+      question: "After Vote Poll",
+      status: "open",
+      allowMultiple: false,
+      resultsVisibility: "after_vote",
+      createdByUid: ADMIN_UID,
+      createdByName: "Alice",
+      options: [
+        { id: "opt_1", text: "A", voterUids: [] },
+        { id: "opt_2", text: "B", voterUids: [] },
+      ],
+      voterUids: [],
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    adminDb.collection("groups").doc("grp_vis").collection("polls").doc("p_after_vote").collection("votes").doc(ADMIN_UID).set({
+      userId: ADMIN_UID,
+      optionIds: ["opt_1"],
+      updatedAt: now,
+    })
+  );
+
+  // Member who hasn't voted cannot read Admin's vote or list votes, but CAN read own (non-existent) vote doc
+  await assertFails(
+    memberDb.collection("groups").doc("grp_vis").collection("polls").doc("p_after_vote").collection("votes").doc(ADMIN_UID).get()
+  );
+  await assertFails(
+    memberDb.collection("groups").doc("grp_vis").collection("polls").doc("p_after_vote").collection("votes").get()
+  );
+  await assertSucceeds(
+    memberDb.collection("groups").doc("grp_vis").collection("polls").doc("p_after_vote").collection("votes").doc(MEMBER_UID).get()
+  );
+
+  // After voting, member CAN read Admin's vote and list all votes
+  await assertSucceeds(
+    memberDb.collection("groups").doc("grp_vis").collection("polls").doc("p_after_vote").collection("votes").doc(MEMBER_UID).set({
+      userId: MEMBER_UID,
+      optionIds: ["opt_2"],
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    memberDb.collection("groups").doc("grp_vis").collection("polls").doc("p_after_vote").collection("votes").doc(ADMIN_UID).get()
+  );
+  await assertSucceeds(
+    memberDb.collection("groups").doc("grp_vis").collection("polls").doc("p_after_vote").collection("votes").get()
+  );
+
+  // after_close poll
+  await assertSucceeds(
+    adminDb.collection("groups").doc("grp_vis").collection("polls").doc("p_after_close").set({
+      groupId: "grp_vis",
+      question: "After Close Poll",
+      status: "open",
+      allowMultiple: false,
+      resultsVisibility: "after_close",
+      createdByUid: ADMIN_UID,
+      createdByName: "Alice",
+      options: [
+        { id: "opt_1", text: "A", voterUids: [] },
+        { id: "opt_2", text: "B", voterUids: [] },
+      ],
+      voterUids: [],
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    adminDb.collection("groups").doc("grp_vis").collection("polls").doc("p_after_close").collection("votes").doc(ADMIN_UID).set({
+      userId: ADMIN_UID,
+      optionIds: ["opt_1"],
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    memberDb.collection("groups").doc("grp_vis").collection("polls").doc("p_after_close").collection("votes").doc(MEMBER_UID).set({
+      userId: MEMBER_UID,
+      optionIds: ["opt_2"],
+      updatedAt: now,
+    })
+  );
+  // Even after voting, member CANNOT see Admin's vote while poll is open
+  await assertSucceeds(
+    memberDb.collection("groups").doc("grp_vis").collection("polls").doc("p_after_close").collection("votes").doc(MEMBER_UID).get()
+  );
+  await assertFails(
+    memberDb.collection("groups").doc("grp_vis").collection("polls").doc("p_after_close").collection("votes").doc(ADMIN_UID).get()
+  );
+  await assertFails(
+    memberDb.collection("groups").doc("grp_vis").collection("polls").doc("p_after_close").collection("votes").get()
+  );
+
+  // Once closed, member CAN read all votes
+  await assertSucceeds(
+    adminDb.collection("groups").doc("grp_vis").collection("polls").doc("p_after_close").update({
+      status: "closed",
+      updatedAt: pastDate(500),
+    })
+  );
+  await assertSucceeds(
+    memberDb.collection("groups").doc("grp_vis").collection("polls").doc("p_after_close").collection("votes").get()
   );
 });
 
@@ -938,12 +1396,9 @@ test("Announcements, Tasks, Emergency Contacts, Itinerary Coordinates, & Poll De
     })
   );
   await assertFails(
-    pollRef(memberDb).update({
-      options: [
-        { id: "opt_1", text: "Scooters", voterUids: [MEMBER_UID] },
-        { id: "opt_2", text: "SUV", voterUids: [] },
-      ],
-      voterUids: [MEMBER_UID],
+    pollRef(memberDb).collection("votes").doc(MEMBER_UID).set({
+      userId: MEMBER_UID,
+      optionIds: ["opt_1"],
       updatedAt: pastDate(1000),
     })
   );
@@ -958,9 +1413,132 @@ test("Announcements, Tasks, Emergency Contacts, Itinerary Coordinates, & Poll De
   await assertSucceeds(
     adminDb.collection("groups").doc("grp_goa").update({
       status: "completed",
+      reopened: false,
       completedAt: pastDate(1000),
       updatedAt: pastDate(1000),
     })
   );
+
+  // Admin can reopen trip with reopened: true; co-admin and member cannot
+  await assertFails(
+    coAdminDb.collection("groups").doc("grp_goa").update({
+      status: "active",
+      reopened: true,
+      completedAt: null,
+      updatedAt: pastDate(500),
+    })
+  );
+  await assertFails(
+    memberDb.collection("groups").doc("grp_goa").update({
+      reopened: true,
+      updatedAt: pastDate(500),
+    })
+  );
+  await assertSucceeds(
+    adminDb.collection("groups").doc("grp_goa").update({
+      status: "active",
+      reopened: true,
+      completedAt: null,
+      updatedAt: pastDate(500),
+    })
+  );
 });
 
+test("Pending settlement cancellation by creator only and cross-member notification delivery", async () => {
+  await seedGroupWithMembers("grp_settle_notif");
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const coAdminDb = testEnv.authenticatedContext(COADMIN_UID).firestore();
+  const memberDb = testEnv.authenticatedContext(MEMBER_UID).firestore();
+  const outsiderDb = testEnv.authenticatedContext(OUTSIDER_UID).firestore();
+  const now = pastDate();
+
+  // Member creates a pending settlement
+  await assertSucceeds(
+    memberDb.collection("groups").doc("grp_settle_notif").collection("settlements").doc("s_pending").set({
+      groupId: "grp_settle_notif",
+      fromUserId: MEMBER_UID,
+      fromUserName: "Charlie",
+      toUserId: ADMIN_UID,
+      toUserName: "Alice",
+      amount: 500,
+      status: "pending",
+      createdByUid: MEMBER_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Admin (non-creator) and outsider cannot delete member's pending settlement
+  await assertFails(
+    adminDb.collection("groups").doc("grp_settle_notif").collection("settlements").doc("s_pending").delete()
+  );
+  await assertFails(
+    outsiderDb.collection("groups").doc("grp_settle_notif").collection("settlements").doc("s_pending").delete()
+  );
+
+  // Creator CAN delete their pending settlement
+  await assertSucceeds(
+    memberDb.collection("groups").doc("grp_settle_notif").collection("settlements").doc("s_pending").delete()
+  );
+
+  // Completed settlement CANNOT be deleted even by creator
+  await assertSucceeds(
+    memberDb.collection("groups").doc("grp_settle_notif").collection("settlements").doc("s_done").set({
+      groupId: "grp_settle_notif",
+      fromUserId: MEMBER_UID,
+      fromUserName: "Charlie",
+      toUserId: ADMIN_UID,
+      toUserName: "Alice",
+      amount: 200,
+      status: "pending",
+      createdByUid: MEMBER_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    adminDb.collection("groups").doc("grp_settle_notif").collection("settlements").doc("s_done").update({
+      status: "completed",
+      confirmedAt: pastDate(1000),
+      updatedAt: pastDate(1000),
+    })
+  );
+  await assertFails(
+    memberDb.collection("groups").doc("grp_settle_notif").collection("settlements").doc("s_done").delete()
+  );
+
+  // Cross-member notification delivery allowed inside same group, blocked for outsider
+  await assertSucceeds(
+    memberDb.collection("users").doc(ADMIN_UID).collection("notifications").doc("n_exp").set({
+      type: "expense",
+      title: "Pending Expense",
+      message: "Charlie added an expense",
+      groupId: "grp_settle_notif",
+      read: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    outsiderDb.collection("users").doc(ADMIN_UID).collection("notifications").doc("n_bad").set({
+      type: "expense",
+      title: "Spoof",
+      message: "Should fail",
+      groupId: "grp_settle_notif",
+      read: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    coAdminDb.collection("users").doc(OUTSIDER_UID).collection("notifications").doc("n_out").set({
+      type: "expense",
+      title: "Bad target",
+      message: "Target not in group",
+      groupId: "grp_settle_notif",
+      read: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+});

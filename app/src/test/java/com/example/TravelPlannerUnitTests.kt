@@ -161,6 +161,12 @@ class TravelPlannerUnitTests {
         val reopenedOverride = TravelGroup(id = "g3", status = "active_override", endDate = "2020-01-01")
         assertFalse(reopenedOverride.isCompleted)
 
+        val reopenedFlag = TravelGroup(id = "g3b", status = "active", reopened = true, endDate = "2020-01-01")
+        assertFalse(reopenedFlag.isCompleted)
+
+        val reCompletedAfterReopen = TravelGroup(id = "g3c", status = "completed", reopened = true, endDate = "2020-01-01")
+        assertTrue(reCompletedAfterReopen.isCompleted)
+
         val futureActive = TravelGroup(id = "g4", status = "active", endDate = "2099-12-31")
         assertFalse(futureActive.isCompleted)
     }
@@ -363,6 +369,63 @@ class TravelPlannerUnitTests {
     }
 
     @Test
+    fun formatters_formatRelativeTimeConvertsUtcToAsiaKolkata() {
+        val ist = java.util.TimeZone.getTimeZone("Asia/Kolkata")
+        assertEquals("2026-12-23 15:45", Formatters.formatRelativeTime("2026-12-23T10:15:30.000Z", ist))
+        assertEquals("2026-12-24 01:30", Formatters.formatRelativeTime("2026-12-23T20:00:00Z", ist))
+        assertEquals("Just now", Formatters.formatRelativeTime(null, ist))
+    }
+
+    @Test
+    fun financeCalculator_subtractsPendingSettlementsFromSuggestions() {
+        val balances = listOf(
+            com.example.data.models.MemberBalance(userId = "u1", name = "Aarav", netBalance = 1000.0),
+            com.example.data.models.MemberBalance(userId = "u2", name = "Diya", netBalance = -1000.0)
+        )
+
+        // Partial pending settlement reduces suggested transfer from ₹1,000 to ₹600
+        val partialPending = listOf(
+            Settlement(id = "s1", fromUserId = "u2", fromUserName = "Diya", toUserId = "u1", toUserName = "Aarav", amount = 400.0, status = "pending")
+        )
+        val partialSuggestions = TravelFinanceCalculator.computeSettlementSuggestions(balances, partialPending)
+        assertEquals(1, partialSuggestions.size)
+        assertEquals(600.0, partialSuggestions.first().amount, 0.001)
+
+        // Full pending settlement clears suggested transfer completely
+        val fullPending = listOf(
+            Settlement(id = "s2", fromUserId = "u2", fromUserName = "Diya", toUserId = "u1", toUserName = "Aarav", amount = 1000.0, status = "pending")
+        )
+        val fullSuggestions = TravelFinanceCalculator.computeSettlementSuggestions(balances, fullPending)
+        assertTrue(fullSuggestions.isEmpty())
+
+        // Completed settlements are already reflected in balances, so must not be subtracted twice
+        val completedOnly = listOf(
+            Settlement(id = "s3", fromUserId = "u2", fromUserName = "Diya", toUserId = "u1", toUserName = "Aarav", amount = 1000.0, status = "completed")
+        )
+        val completedSuggestions = TravelFinanceCalculator.computeSettlementSuggestions(balances, completedOnly)
+        assertEquals(1, completedSuggestions.size)
+        assertEquals(1000.0, completedSuggestions.first().amount, 0.001)
+    }
+
+    @Test
+    fun notificationPreferences_filtersTypesCorrectly() {
+        val prefs = com.example.data.local.NotificationPreferences(
+            expenseAlerts = false,
+            itineraryUpdates = true,
+            movementUpdates = false,
+            chatMessages = true,
+            settlementReminders = false
+        )
+        assertFalse(prefs.allowsType("expense"))
+        assertFalse(prefs.allowsType("budget_alert"))
+        assertTrue(prefs.allowsType("itinerary"))
+        assertFalse(prefs.allowsType("movement"))
+        assertTrue(prefs.allowsType("chat"))
+        assertFalse(prefs.allowsType("settlement"))
+        assertTrue(prefs.allowsType("group"))
+    }
+
+    @Test
     fun groupDetailViewModel_blocksNonAdminFromAutoApproveBudgetAndSingleOngoingMovement() = runTest {
         val repo = FakeTravelRepository(
             group = TravelGroup(id = "g1", name = "Manali", currentUserRole = "co-admin"),
@@ -448,23 +511,29 @@ class TravelPlannerUnitTests {
     }
 
     @Test
-    fun groupDetailViewModel_preventsDuplicateSingleChoiceVoteAndDoubleSettlementConfirm() = runTest {
+    fun groupDetailViewModel_allowsVoteChangeOnOpenPollAndBlocksNonRecipientOrDuplicateSettlementConfirm() = runTest {
         var confirmCalls = 0
-        val completedSettlement = Settlement(id = "s1", amount = 300.0, status = "completed")
+        var voteCalls = 0
+        val completedSettlement = Settlement(id = "s1", toUserId = "u1", amount = 300.0, status = "completed")
+        val otherRecipientSettlement = Settlement(id = "s2", toUserId = "u2", amount = 500.0, status = "pending")
         val votedPoll = Poll(
             id = "p1",
             question = "Dinner Spot?",
             status = "open",
             allowMultiple = false,
             userHasVoted = true,
-            options = listOf(PollOption(id = "o1", text = "Thali House", voteCount = 1, votedByMe = true))
+            options = listOf(
+                PollOption(id = "o1", text = "Thali House", voteCount = 1, votedByMe = true),
+                PollOption(id = "o2", text = "Biryani Place", voteCount = 0, votedByMe = false)
+            )
         )
 
         val repo = FakeTravelRepository(
-            group = TravelGroup(id = "g1", name = "Jaipur", currentUserRole = "admin"),
-            settlements = listOf(completedSettlement),
+            group = TravelGroup(id = "g1", name = "Jaipur", adminUid = "u1", coAdminUids = listOf("u2"), currentUserRole = "admin"),
+            settlements = listOf(completedSettlement, otherRecipientSettlement),
             polls = listOf(votedPoll),
-            onConfirmSettlementCalled = { confirmCalls++ }
+            onConfirmSettlementCalled = { confirmCalls++ },
+            onCastVoteCalled = { voteCalls++ }
         )
         val vm = GroupDetailViewModel(repo)
         vm.loadGroup("g1")
@@ -475,19 +544,129 @@ class TravelPlannerUnitTests {
         advanceUntilIdle()
         assertEquals(0, confirmCalls)
 
-        // Single-choice poll already voted must be blocked
-        vm.castVote(votedPoll, "o1")
-        assertNotNull(vm.uiState.value.errorMessage)
-        assertTrue(vm.uiState.value.errorMessage!!.contains("already voted"))
+        // Non-recipient leader must be blocked from confirming settlement
+        vm.confirmSettlement("s2")
+        advanceUntilIdle()
+        assertEquals(0, confirmCalls)
+        assertTrue(vm.uiState.value.errorMessage.orEmpty().contains("recipient"))
+
+        // Single-choice poll already voted CAN be changed while open
+        vm.castVote(votedPoll, "o2")
+        advanceUntilIdle()
+        assertEquals(1, voteCalls)
+    }
+
+    @Test
+    fun groupDetailViewModel_blocksLeaderSelfApprovalWhenCoAdminExistsAndAllowsWhenSoleLeader() = runTest {
+        var approveCalls = 0
+        val selfCreatedExpense = Expense(id = "e1", groupId = "g1", amount = 500.0, status = "pending", createdByUid = "u1", paidById = "u2")
+        val multiLeaderGroup = TravelGroup(id = "g1", name = "Goa", adminUid = "u1", coAdminUids = listOf("u2"), currentUserRole = "admin")
+        val multiRepo = FakeTravelRepository(
+            group = multiLeaderGroup,
+            expenses = listOf(selfCreatedExpense),
+            onApproveExpenseCalled = { approveCalls++ }
+        )
+        val multiVm = GroupDetailViewModel(multiRepo)
+        multiVm.loadGroup("g1")
+        advanceUntilIdle()
+
+        multiVm.approveExpense("e1")
+        advanceUntilIdle()
+        assertEquals(0, approveCalls)
+        assertTrue(multiVm.uiState.value.errorMessage.orEmpty().contains("Another leader"))
+
+        val soleLeaderGroup = multiLeaderGroup.copy(coAdminUids = emptyList())
+        val soleRepo = FakeTravelRepository(
+            group = soleLeaderGroup,
+            expenses = listOf(selfCreatedExpense),
+            onApproveExpenseCalled = { approveCalls++ }
+        )
+        val soleVm = GroupDetailViewModel(soleRepo)
+        soleVm.loadGroup("g1")
+        advanceUntilIdle()
+
+        soleVm.approveExpense("e1")
+        advanceUntilIdle()
+        assertEquals(1, approveCalls)
+    }
+
+    @Test
+    fun dashboardUiState_calculatesTotalsFromExpensesCollectionOnly() {
+        val state = com.example.viewmodel.DashboardUiState(
+            groups = listOf(
+                TravelGroup(
+                    id = "g1",
+                    name = "Goa",
+                    currentUserRole = "admin",
+                    totalExpenses = 999999.0, // stale stored value must be ignored
+                    pendingApprovalsCount = 99
+                ),
+                TravelGroup(
+                    id = "g2",
+                    name = "Manali",
+                    currentUserRole = "member",
+                    totalExpenses = 500000.0,
+                    pendingApprovalsCount = 50
+                )
+            ),
+            allExpenses = listOf(
+                Expense(id = "e1", groupId = "g1", amount = 1200.0, status = "approved"),
+                Expense(id = "e2", groupId = "g1", amount = 450.0, status = "pending"),
+                Expense(id = "e3", groupId = "g2", amount = 800.0, status = "approved"),
+                Expense(id = "e4", groupId = "g2", amount = 300.0, status = "pending")
+            )
+        )
+        assertEquals(2000.0, state.totalGroupExpenses, 0.001)
+        assertEquals(1, state.pendingApprovalsCount)
+    }
+
+    @Test
+    fun groupDetailViewModel_cancelSettlementAllowsCreatorForPendingOnly() = runTest {
+        var cancelCalls = 0
+        val ownPending = Settlement(id = "s_own", fromUserId = "u1", toUserId = "u2", amount = 500.0, status = "pending", createdByUid = "u1")
+        val otherPending = Settlement(id = "s_other", fromUserId = "u2", toUserId = "u1", amount = 300.0, status = "pending", createdByUid = "u2")
+        val ownCompleted = Settlement(id = "s_done", fromUserId = "u1", toUserId = "u2", amount = 200.0, status = "completed", createdByUid = "u1")
+
+        val repo = FakeTravelRepository(
+            group = TravelGroup(id = "g1", name = "Ooty", adminUid = "u1", currentUserRole = "admin"),
+            settlements = listOf(ownPending, otherPending, ownCompleted),
+            onCancelSettlementCalled = { cancelCalls++ }
+        )
+        val vm = GroupDetailViewModel(repo)
+        vm.loadGroup("g1")
+        advanceUntilIdle()
+
+        // Non-creator blocked
+        vm.cancelSettlement("s_other")
+        advanceUntilIdle()
+        assertEquals(0, cancelCalls)
+        assertTrue(vm.uiState.value.errorMessage.orEmpty().contains("recorded"))
+
+        // Completed blocked
+        vm.clearFeedback()
+        vm.cancelSettlement("s_done")
+        advanceUntilIdle()
+        assertEquals(0, cancelCalls)
+        assertTrue(vm.uiState.value.errorMessage.orEmpty().contains("pending"))
+
+        // Creator canceling pending succeeds
+        vm.clearFeedback()
+        vm.cancelSettlement("s_own")
+        advanceUntilIdle()
+        assertEquals(1, cancelCalls)
     }
 
     private class FakeTravelRepository(
         private val group: TravelGroup,
+        private val expenses: List<Expense> = emptyList(),
         private val itineraryItems: List<ItineraryItem> = emptyList(),
         private val movements: List<MovementRecord> = emptyList(),
         private val settlements: List<Settlement> = emptyList(),
         private val polls: List<Poll> = emptyList(),
         private val onConfirmSettlementCalled: () -> Unit = {},
+        private val onCancelSettlementCalled: () -> Unit = {},
+        private val onApproveExpenseCalled: () -> Unit = {},
+        private val onCastVoteCalled: () -> Unit = {},
         private val onUpdateItineraryCalled: (String, String?) -> Unit = { _, _ -> }
     ) : TravelDataRepository {
         override val syncStatus: StateFlow<SyncStatusMetadata> = MutableStateFlow(SyncStatusMetadata())
@@ -504,11 +683,12 @@ class TravelPlannerUnitTests {
         override fun observeGroupMembers(groupId: String): Flow<List<GroupMember>> = flowOf(group.members)
         override suspend fun createGroup(request: CreateGroupRequest): Result<TravelGroup> = Result.success(group)
         override suspend fun joinGroupByInviteCode(inviteCode: String): Result<TravelGroup> = Result.success(group)
+        override suspend fun resetInviteCode(groupId: String): Result<String> = Result.success("NEW1234")
         override suspend fun updateMemberRole(groupId: String, targetUserId: String, newRole: GroupRole): Result<Unit> = Result.success(Unit)
         override suspend fun removeMember(groupId: String, targetUserId: String): Result<Unit> = Result.success(Unit)
         override suspend fun setAutoApproveExpenses(groupId: String, enabled: Boolean): Result<Unit> = Result.success(Unit)
         override suspend fun setTripCompleted(groupId: String, completed: Boolean): Result<Unit> = Result.success(Unit)
-        override fun observeGroupExpenses(groupId: String): Flow<List<Expense>> = flowOf(emptyList())
+        override fun observeGroupExpenses(groupId: String): Flow<List<Expense>> = flowOf(expenses)
         override fun observeGroupSettlements(groupId: String): Flow<List<Settlement>> = flowOf(settlements)
         override fun observeGroupItinerary(groupId: String): Flow<List<ItineraryItem>> = flowOf(itineraryItems)
         override fun observeGroupMovements(groupId: String): Flow<List<MovementRecord>> = flowOf(movements)
@@ -521,7 +701,10 @@ class TravelPlannerUnitTests {
         override fun observeGroupEmergencyContacts(groupId: String): Flow<List<EmergencyContact>> = flowOf(emptyList())
         override fun observeExpenseComments(groupId: String, expenseId: String): Flow<List<ExpenseComment>> = flowOf(emptyList())
         override suspend fun addExpense(groupId: String, request: CreateExpenseRequest): Result<Expense> = Result.success(Expense())
-        override suspend fun approveExpense(groupId: String, expenseId: String): Result<Unit> = Result.success(Unit)
+        override suspend fun approveExpense(groupId: String, expenseId: String): Result<Unit> {
+            onApproveExpenseCalled()
+            return Result.success(Unit)
+        }
         override suspend fun rejectExpense(groupId: String, expenseId: String, reason: String): Result<Unit> = Result.success(Unit)
         override suspend fun fetchReceipt(groupId: String, receiptId: String): Result<ExpenseReceipt> = Result.success(ExpenseReceipt())
         override suspend fun replaceExpenseReceipt(groupId: String, expenseId: String, existingReceiptId: String?, draft: ReceiptAttachmentDraft): Result<Unit> = Result.success(Unit)
@@ -533,6 +716,10 @@ class TravelPlannerUnitTests {
         override suspend fun createSettlement(groupId: String, request: CreateSettlementRequest): Result<Settlement> = Result.success(Settlement())
         override suspend fun confirmSettlement(groupId: String, settlementId: String): Result<Unit> {
             onConfirmSettlementCalled()
+            return Result.success(Unit)
+        }
+        override suspend fun cancelSettlement(groupId: String, settlementId: String): Result<Unit> {
+            onCancelSettlementCalled()
             return Result.success(Unit)
         }
         override suspend fun getGroupItinerarySnapshot(groupId: String): Result<List<ItineraryItem>> = Result.success(itineraryItems)
@@ -565,7 +752,10 @@ class TravelPlannerUnitTests {
             closesAtMillis: Long,
             resultsVisibility: PollResultsVisibility
         ): Result<Poll> = Result.success(Poll())
-        override suspend fun castVote(groupId: String, pollId: String, optionId: String): Result<Unit> = Result.success(Unit)
+        override suspend fun castVote(groupId: String, pollId: String, optionId: String): Result<Unit> {
+            onCastVoteCalled()
+            return Result.success(Unit)
+        }
         override suspend fun closePoll(groupId: String, pollId: String): Result<Unit> = Result.success(Unit)
     }
 }

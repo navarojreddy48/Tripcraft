@@ -56,6 +56,7 @@ interface TravelDataRepository {
     fun observeGroupMembers(groupId: String): Flow<List<GroupMember>>
     suspend fun createGroup(request: CreateGroupRequest): Result<TravelGroup>
     suspend fun joinGroupByInviteCode(inviteCode: String): Result<TravelGroup>
+    suspend fun resetInviteCode(groupId: String): Result<String>
     suspend fun updateMemberRole(groupId: String, targetUserId: String, newRole: GroupRole): Result<Unit>
     suspend fun removeMember(groupId: String, targetUserId: String): Result<Unit>
     suspend fun setAutoApproveExpenses(groupId: String, enabled: Boolean): Result<Unit>
@@ -99,6 +100,7 @@ interface TravelDataRepository {
     // Settlements
     suspend fun createSettlement(groupId: String, request: CreateSettlementRequest): Result<Settlement>
     suspend fun confirmSettlement(groupId: String, settlementId: String): Result<Unit>
+    suspend fun cancelSettlement(groupId: String, settlementId: String): Result<Unit>
 
     // Itinerary & Map Locations
     suspend fun getGroupItinerarySnapshot(groupId: String): Result<List<ItineraryItem>>

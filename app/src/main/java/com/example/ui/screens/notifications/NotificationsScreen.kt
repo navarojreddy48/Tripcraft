@@ -60,7 +60,8 @@ fun NotificationsScreen(
     onRefresh: () -> Unit,
     onMarkRead: (String) -> Unit,
     onMarkAllRead: () -> Unit,
-    onOpenGroup: (String) -> Unit
+    onOpenGroup: (String) -> Unit,
+    onClearFeedback: () -> Unit = {}
 ) {
     LaunchedEffect(Unit) {
         onRefresh()
@@ -105,7 +106,13 @@ fun NotificationsScreen(
         }
 
         if (uiState.errorMessage != null) {
-            item { ErrorBanner(message = uiState.errorMessage, onRetry = onRefresh) }
+            item {
+                ErrorBanner(
+                    message = uiState.errorMessage,
+                    onRetry = onRefresh,
+                    onDismiss = onClearFeedback
+                )
+            }
         }
 
         if (uiState.isLoading && uiState.notifications.isEmpty()) {

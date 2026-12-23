@@ -112,14 +112,47 @@ object Formatters {
         }
     }
 
-    fun formatRelativeTime(raw: String?): String {
+    private val utcTimestampPatterns = listOf(
+        "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+        "yyyy-MM-dd'T'HH:mm:ss'Z'",
+        "yyyy-MM-dd'T'HH:mm'Z'",
+        "yyyy-MM-dd HH:mm:ss",
+        "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
+        "yyyy-MM-dd'T'HH:mm:ssXXX"
+    )
+
+    private fun parseUtcTimestamp(raw: String): Date? {
+        val trimmed = raw.trim()
+        val utc = TimeZone.getTimeZone("UTC")
+        for (pattern in utcTimestampPatterns) {
+            val parsed = runCatching {
+                SimpleDateFormat(pattern, Locale.US).apply {
+                    isLenient = false
+                    if (!pattern.contains("XXX")) {
+                        timeZone = utc
+                    }
+                }.parse(trimmed)
+            }.getOrNull()
+            if (parsed != null) return parsed
+        }
+        return null
+    }
+
+    fun formatRelativeTime(raw: String?, timeZone: TimeZone = TimeZone.getDefault()): String {
         if (raw.isNullOrBlank()) return "Just now"
+        val parsed = parseUtcTimestamp(raw)
+        if (parsed != null) {
+            return SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).apply {
+                this.timeZone = timeZone
+            }.format(parsed)
+        }
         val cleaned = raw.replace("T", " ").substringBefore(".").removeSuffix("Z")
         return if (cleaned.length > 16) cleaned.take(16) else cleaned
     }
 
     /** Backward-compatible alias. */
-    fun shortTimestamp(raw: String?): String = formatRelativeTime(raw)
+    fun shortTimestamp(raw: String?, timeZone: TimeZone = TimeZone.getDefault()): String =
+        formatRelativeTime(raw, timeZone)
 
     fun formatMillisShort(epochMillis: Long): String {
         if (epochMillis <= 0L) return "Not set"

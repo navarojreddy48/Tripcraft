@@ -69,7 +69,8 @@ fun GroupsScreen(
     onCreateGroup: (String, String, String, String, String) -> Unit,
     onJoinGroup: (String) -> Unit,
     onOpenGroup: (String) -> Unit,
-    onImportFromPdf: () -> Unit = {}
+    onImportFromPdf: () -> Unit = {},
+    onClearFeedback: () -> Unit = {}
 ) {
     var showCreateDialog by remember { mutableStateOf(false) }
     var showJoinDialog by remember { mutableStateOf(false) }
@@ -170,10 +171,21 @@ fun GroupsScreen(
         }
 
         if (uiState.errorMessage != null) {
-            item { ErrorBanner(message = uiState.errorMessage, onRetry = onRefresh) }
+            item {
+                ErrorBanner(
+                    message = uiState.errorMessage,
+                    onRetry = onRefresh,
+                    onDismiss = onClearFeedback
+                )
+            }
         }
         if (uiState.actionFeedback != null) {
-            item { SuccessBanner(message = uiState.actionFeedback) }
+            item {
+                SuccessBanner(
+                    message = uiState.actionFeedback,
+                    onDismiss = onClearFeedback
+                )
+            }
         }
 
         if (uiState.isLoading && uiState.groups.isEmpty()) {

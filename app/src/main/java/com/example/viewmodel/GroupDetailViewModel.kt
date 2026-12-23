@@ -239,7 +239,10 @@ class GroupDetailViewModel(
                     expenses = core.expenses,
                     settlements = core.settlements
                 )
-                val suggestions = TravelFinanceCalculator.computeSettlementSuggestions(balances)
+                val suggestions = TravelFinanceCalculator.computeSettlementSuggestions(
+                    balances = balances,
+                    settlements = core.settlements
+                )
                 val analytics = TravelFinanceCalculator.computeGroupAnalytics(
                     expenses = core.expenses,
                     settlements = core.settlements,
@@ -519,6 +522,26 @@ class GroupDetailViewModel(
         }
     }
 
+    fun resetInviteCode() {
+        val groupId = _uiState.value.groupId
+        if (!_uiState.value.currentUserRole.canManageRoles()) {
+            _uiState.update { it.copy(errorMessage = "Only the group Admin can reset the invite code.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.resetInviteCode(groupId)
+                .onSuccess { newCode ->
+                    _uiState.update {
+                        it.copy(isBusy = false, successMessage = "Invite code reset to $newCode.")
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isBusy = false, errorMessage = err.message) }
+                }
+        }
+    }
+
     fun removeMember(userId: String) {
         val groupId = _uiState.value.groupId
         if (!_uiState.value.currentUserRole.canManageRoles()) {
@@ -529,7 +552,9 @@ class GroupDetailViewModel(
             _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
             repository.removeMember(groupId, userId)
                 .onSuccess {
-                    _uiState.update { it.copy(isBusy = false, successMessage = "Member removed from group.") }
+                    _uiState.update {
+                        it.copy(isBusy = false, successMessage = "Member removed and invite code rotated.")
+                    }
                 }
                 .onFailure { err ->
                     _uiState.update { it.copy(isBusy = false, errorMessage = err.message) }
@@ -608,9 +633,19 @@ class GroupDetailViewModel(
     }
 
     fun approveExpense(expenseId: String) {
-        val groupId = _uiState.value.groupId
-        if (!_uiState.value.currentUserRole.canVerifyExpenses()) {
+        val state = _uiState.value
+        val groupId = state.groupId
+        if (!state.currentUserRole.canVerifyExpenses()) {
             _uiState.update { it.copy(errorMessage = "Only Admin or Co-admin can approve expenses.") }
+            return
+        }
+        val currentUid = repository.currentUserId().orEmpty()
+        val expense = state.expenses.firstOrNull { it.id == expenseId }
+        val group = state.group
+        if (expense != null && group != null && !group.canApproveExpense(expense, currentUid, state.currentUserRole)) {
+            _uiState.update {
+                it.copy(errorMessage = "Another leader must approve an expense you created or paid for.")
+            }
             return
         }
         viewModelScope.launch {
@@ -784,6 +819,13 @@ class GroupDetailViewModel(
         if (existing?.isCompleted == true || settlementId in _uiState.value.confirmingSettlementIds) {
             return
         }
+        val currentUid = repository.currentUserId().orEmpty()
+        if (existing != null && existing.toUserId.isNotBlank() && existing.toUserId != currentUid) {
+            _uiState.update {
+                it.copy(errorMessage = "Only the payment recipient can confirm this settlement.")
+            }
+            return
+        }
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
@@ -808,6 +850,35 @@ class GroupDetailViewModel(
                             errorMessage = err.message
                         )
                     }
+                }
+        }
+    }
+
+    fun cancelSettlement(settlementId: String) {
+        val groupId = _uiState.value.groupId
+        val existing = _uiState.value.settlements.firstOrNull { it.id == settlementId } ?: return
+        if (existing.isCompleted) {
+            _uiState.update { it.copy(errorMessage = "Only pending settlements can be canceled.") }
+            return
+        }
+        val currentUid = repository.currentUserId().orEmpty()
+        if (existing.createdByUid != currentUid) {
+            _uiState.update { it.copy(errorMessage = "Only the member who recorded this settlement can cancel it.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null, successMessage = null) }
+            repository.cancelSettlement(groupId, settlementId)
+                .onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            successMessage = "Pending settlement canceled."
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isBusy = false, errorMessage = err.message) }
                 }
         }
     }
@@ -1196,10 +1267,6 @@ class GroupDetailViewModel(
         val groupId = _uiState.value.groupId
         if (!poll.isOpen) {
             _uiState.update { it.copy(errorMessage = "This poll is already closed.") }
-            return
-        }
-        if (!poll.allowMultiple && poll.userHasVoted) {
-            _uiState.update { it.copy(errorMessage = "You have already voted in this single-choice poll.") }
             return
         }
         viewModelScope.launch {

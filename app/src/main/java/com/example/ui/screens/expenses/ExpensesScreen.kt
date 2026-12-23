@@ -107,7 +107,8 @@ import com.example.viewmodel.DashboardUiState
 fun ExpensesOverviewScreen(
     uiState: DashboardUiState,
     onRefresh: () -> Unit,
-    onOpenGroupExpenses: (String) -> Unit
+    onOpenGroupExpenses: (String) -> Unit,
+    onClearFeedback: () -> Unit = {}
 ) {
     var statusFilter by remember { mutableStateOf<ExpenseStatus?>(null) }
     val filteredExpenses = remember(uiState.allExpenses, statusFilter) {
@@ -124,7 +125,13 @@ fun ExpensesOverviewScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         if (uiState.errorMessage != null) {
-            item { ErrorBanner(message = uiState.errorMessage, onRetry = onRefresh) }
+            item {
+                ErrorBanner(
+                    message = uiState.errorMessage,
+                    onRetry = onRefresh,
+                    onDismiss = onClearFeedback
+                )
+            }
         }
 
         if (uiState.groups.isNotEmpty()) {
@@ -401,9 +408,19 @@ fun GroupExpensesSection(
                 val canEditReceipt = currentUserRole.canVerifyExpenses() ||
                     expense.createdByUid == currentUserId ||
                     expense.paidById == currentUserId
+                val isPendingLeaderView = currentUserRole.canVerifyExpenses() && expense.parsedStatus == ExpenseStatus.PENDING
+                val canApproveThis = isPendingLeaderView &&
+                    (group?.canApproveExpense(expense, currentUserId, currentUserRole) ?: true)
+                val blockedReason = if (isPendingLeaderView && !canApproveThis) {
+                    "Another leader must approve an expense you created or paid for."
+                } else {
+                    null
+                }
                 ExpenseCard(
                     expense = expense,
-                    canVerify = currentUserRole.canVerifyExpenses() && expense.parsedStatus == ExpenseStatus.PENDING,
+                    canVerify = isPendingLeaderView,
+                    canApprove = canApproveThis,
+                    selfApprovalBlockedMessage = blockedReason,
                     canAttachReceipt = canEditReceipt,
                     onApprove = { onApproveExpense(expense.id) },
                     onReject = { rejectingExpense = expense },
@@ -509,6 +526,8 @@ private fun ExpenseStatusFilterRow(
 fun ExpenseCard(
     expense: Expense,
     canVerify: Boolean,
+    canApprove: Boolean = canVerify,
+    selfApprovalBlockedMessage: String? = null,
     canAttachReceipt: Boolean = false,
     onApprove: () -> Unit,
     onReject: () -> Unit,
@@ -614,6 +633,13 @@ fun ExpenseCard(
 
         if (canVerify) {
             Spacer(Modifier.height(12.dp))
+            if (!selfApprovalBlockedMessage.isNullOrBlank()) {
+                Text(
+                    text = selfApprovalBlockedMessage,
+                    style = MaterialTheme.typography.labelSmall.copy(color = SecondaryText)
+                )
+                Spacer(Modifier.height(6.dp))
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -621,6 +647,7 @@ fun ExpenseCard(
                 PrimaryButton(
                     text = "Approve",
                     icon = Icons.Outlined.Check,
+                    enabled = canApprove,
                     onClick = onApprove,
                     modifier = Modifier.weight(1f),
                     testTag = "approve_expense_${expense.id}"

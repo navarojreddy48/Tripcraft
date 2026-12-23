@@ -68,7 +68,8 @@ fun ProfileScreen(
     notificationPrefs: NotificationPreferences,
     onUpdateProfile: (String, String?, String?) -> Unit,
     onUpdateNotificationPrefs: (NotificationPreferences) -> Unit,
-    onLogout: () -> Unit
+    onLogout: () -> Unit,
+    onClearFeedback: () -> Unit = {}
 ) {
     var editName by remember(user?.name) { mutableStateOf(user?.name.orEmpty()) }
     var editPhone by remember(user?.phone) { mutableStateOf(user?.phone.orEmpty()) }
@@ -92,10 +93,10 @@ fun ProfileScreen(
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         if (uiState.errorMessage != null) {
-            item { ErrorBanner(message = uiState.errorMessage) }
+            item { ErrorBanner(message = uiState.errorMessage, onDismiss = onClearFeedback) }
         }
         if (uiState.successMessage != null) {
-            item { SuccessBanner(message = uiState.successMessage) }
+            item { SuccessBanner(message = uiState.successMessage, onDismiss = onClearFeedback) }
         }
 
         // Profile Summary & Photo Picker

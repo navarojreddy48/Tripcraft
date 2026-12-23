@@ -45,10 +45,14 @@ import com.google.firebase.firestore.SnapshotMetadata
 import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onCompletion
@@ -311,6 +315,35 @@ class FirebaseTravelRepository(
         }
     }
 
+    private suspend fun createNotificationsForUsers(
+        recipientUids: Collection<String>,
+        actorUid: String,
+        type: String,
+        title: String,
+        message: String,
+        groupId: String?
+    ) {
+        val targets = recipientUids
+            .map { it.trim() }
+            .filter { it.isNotBlank() && it != actorUid }
+            .distinct()
+        if (targets.isEmpty()) return
+        val payload = mapOf<String, Any?>(
+            "type" to type,
+            "title" to title.take(120),
+            "message" to message.take(500),
+            "groupId" to groupId,
+            "read" to false,
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp()
+        ).filterValues { it != null }
+        targets.forEach { recipientUid ->
+            runCatching {
+                db.collection("users").document(recipientUid).collection("notifications").add(payload).await()
+            }
+        }
+    }
+
     // --- Groups & Members ---
 
     override fun observeUserGroups(): Flow<List<TravelGroup>> {
@@ -364,7 +397,7 @@ class FirebaseTravelRepository(
             val profile = fetchCurrentUserProfileOrFallback(uid)
             val groupRef = db.collection("groups").document()
             val groupId = groupRef.id
-            val inviteCode = FirestoreDocumentMappers.generateInviteCode()
+            val inviteCode = generateUniqueInviteCode()
 
             val currencyCode = request.currency.ifBlank { Formatters.DEFAULT_CURRENCY_CODE }.take(8)
             val safeName = request.name.trim().take(100)
@@ -390,19 +423,11 @@ class FirebaseTravelRepository(
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
-            // 1. Create parent group first so subcollection security rules can evaluate isGroupMember/isGroupAdmin
-            groupRef.set(groupData).await()
-
-            // 2. Register invite code lookup document
-            db.collection("inviteCodes").document(inviteCode).set(
-                mapOf(
-                    "groupId" to groupId,
-                    "adminUid" to uid,
-                    "createdAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-
-            // 3. Create Admin member record
+            val inviteCodeData = mapOf(
+                "groupId" to groupId,
+                "adminUid" to uid,
+                "createdAt" to FieldValue.serverTimestamp()
+            )
             val memberData = mapOf<String, Any?>(
                 "userId" to uid,
                 "name" to profile.name,
@@ -412,7 +437,13 @@ class FirebaseTravelRepository(
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             ).filterValues { it != null }
-            groupRef.collection("members").document(uid).set(memberData).await()
+
+            // Write group, invite code lookup, and admin member document atomically in one batch
+            val batch = db.batch()
+            batch.set(groupRef, groupData)
+            batch.set(db.collection("inviteCodes").document(inviteCode), inviteCodeData)
+            batch.set(groupRef.collection("members").document(uid), memberData)
+            batch.commit().await()
 
             // 4. Append initial activity & notification
             logActivity(groupId, request.name.trim(), "group", profile.name, "Created travel group \"${request.name.trim()}\"")
@@ -477,6 +508,7 @@ class FirebaseTravelRepository(
                 groupRef.update(
                     mapOf(
                         "memberUids" to FieldValue.arrayUnion(uid),
+                        "lastJoinCode" to code,
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                 ).await()
@@ -500,10 +532,12 @@ class FirebaseTravelRepository(
                 ).filterValues { it != null }
                 memberDocRef.set(memberPayload).await()
                 logActivity(groupId, group.name, "group", profile.name, "${profile.name} joined the trip")
-                createSelfNotification(
+                createNotificationsForUsers(
+                    recipientUids = listOf(group.adminUid),
+                    actorUid = uid,
                     type = "group",
-                    title = "Joined ${group.name}",
-                    message = "You are now part of ${group.name} (${group.destination}).",
+                    title = "New Member Joined ${group.name}",
+                    message = "${profile.name} joined ${group.name}.",
                     groupId = groupId
                 )
             }
@@ -556,25 +590,91 @@ class FirebaseTravelRepository(
         }
     }
 
+    override suspend fun resetInviteCode(groupId: String): Result<String> {
+        val path = "groups/$groupId"
+        return try {
+            val uid = requireUid()
+            val profile = fetchCurrentUserProfileOrFallback(uid)
+            val groupRef = db.collection("groups").document(groupId)
+            val groupSnap = getDocumentServerFirst(groupRef)
+            val groupName = groupSnap.getString("name").orEmpty()
+            val oldCode = groupSnap.getString("inviteCode").orEmpty()
+            val adminUid = groupSnap.getString("adminUid").orEmpty()
+            if (adminUid != uid) {
+                return Result.failure(IllegalStateException("Only the group Admin can reset the invite code."))
+            }
+
+            val newCode = generateUniqueInviteCode(excludeCode = oldCode)
+            val batch = db.batch()
+            batch.update(
+                groupRef,
+                mapOf(
+                    "inviteCode" to newCode,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            if (oldCode.isNotBlank()) {
+                batch.delete(db.collection("inviteCodes").document(oldCode))
+            }
+            batch.set(
+                db.collection("inviteCodes").document(newCode),
+                mapOf(
+                    "groupId" to groupId,
+                    "adminUid" to uid,
+                    "createdAt" to FieldValue.serverTimestamp()
+                )
+            )
+            batch.commit().await()
+
+            logActivity(groupId, groupName, "group", profile.name, "Reset the group invitation code")
+            Result.success(newCode)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(Exception(handleFirestoreError(e, OperationType.UPDATE, path), e))
+        }
+    }
+
     override suspend fun removeMember(groupId: String, targetUserId: String): Result<Unit> {
         val path = "groups/$groupId/members/$targetUserId"
         return try {
             val uid = requireUid()
             val profile = fetchCurrentUserProfileOrFallback(uid)
             val groupRef = db.collection("groups").document(groupId)
-            val groupSnap = groupRef.get().await()
+            val groupSnap = getDocumentServerFirst(groupRef)
             val groupName = groupSnap.getString("name").orEmpty()
+            val oldCode = groupSnap.getString("inviteCode").orEmpty()
+            val adminUid = groupSnap.getString("adminUid").orEmpty()
+            if (adminUid != uid) {
+                return Result.failure(IllegalStateException("Only the group Admin can remove members."))
+            }
 
-            groupRef.collection("members").document(targetUserId).delete().await()
-            groupRef.update(
+            val newCode = generateUniqueInviteCode(excludeCode = oldCode)
+            val batch = db.batch()
+            batch.delete(groupRef.collection("members").document(targetUserId))
+            batch.update(
+                groupRef,
                 mapOf(
                     "memberUids" to FieldValue.arrayRemove(targetUserId),
                     "coAdminUids" to FieldValue.arrayRemove(targetUserId),
+                    "inviteCode" to newCode,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-            ).await()
+            )
+            if (oldCode.isNotBlank()) {
+                batch.delete(db.collection("inviteCodes").document(oldCode))
+            }
+            batch.set(
+                db.collection("inviteCodes").document(newCode),
+                mapOf(
+                    "groupId" to groupId,
+                    "adminUid" to uid,
+                    "createdAt" to FieldValue.serverTimestamp()
+                )
+            )
+            batch.commit().await()
 
-            logActivity(groupId, groupName, "group", profile.name, "Removed a member from the group")
+            logActivity(groupId, groupName, "group", profile.name, "Removed a member and rotated the invite code")
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -689,15 +789,68 @@ class FirebaseTravelRepository(
             }
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     override fun observeGroupPolls(groupId: String): Flow<List<Poll>> {
         val uid = auth.currentUser?.uid ?: return flowOf(emptyList())
-        return db.collection("groups").document(groupId)
-            .collection("polls")
+        val pollsCollection = db.collection("groups").document(groupId).collection("polls")
+        return pollsCollection
             .snapshots()
-            .map { snap ->
-                snap.documents
-                    .map { FirestoreDocumentMappers.toPoll(it, uid) }
-                    .sortedByDescending { it.createdAt.orEmpty() }
+            .flatMapLatest { snap ->
+                val basePolls = snap.documents.map { FirestoreDocumentMappers.toPoll(it, uid) }
+                if (basePolls.isEmpty()) {
+                    flowOf(emptyList())
+                } else {
+                    val pollFlows = basePolls.map { basePoll ->
+                        val votesCollection = pollsCollection.document(basePoll.id).collection("votes")
+                        // Always observe the caller's own vote doc (permitted regardless of resultsVisibility)
+                        val ownVoteFlow = votesCollection.document(uid)
+                            .snapshots()
+                            .map { doc ->
+                                if (doc.exists()) {
+                                    (doc.get("optionIds") as? List<*>)
+                                        ?.mapNotNull { it as? String }
+                                        ?.filter { it.isNotBlank() }
+                                        .orEmpty()
+                                } else {
+                                    emptyList()
+                                }
+                            }
+                            .catch { emit(emptyList()) }
+
+                        ownVoteFlow.flatMapLatest { ownOptionIds ->
+                            val isClosedOrExpired = !basePoll.isEffectivelyOpen()
+                            val canListOthers = when (basePoll.parsedVisibility) {
+                                PollResultsVisibility.ALWAYS -> true
+                                PollResultsVisibility.AFTER_VOTE -> ownOptionIds.isNotEmpty() || isClosedOrExpired
+                                PollResultsVisibility.AFTER_CLOSE -> isClosedOrExpired
+                            }
+                            if (canListOthers) {
+                                votesCollection
+                                    .snapshots()
+                                    .map { voteSnap ->
+                                        val voteMap = voteSnap.documents.associate { voteDoc ->
+                                            val chosen = (voteDoc.get("optionIds") as? List<*>)
+                                                ?.mapNotNull { it as? String }
+                                                ?.filter { it.isNotBlank() }
+                                                .orEmpty()
+                                            voteDoc.id to chosen
+                                        }
+                                        FirestoreDocumentMappers.mergePollWithVotes(basePoll, voteMap, uid)
+                                    }
+                                    .catch {
+                                        val fallbackMap = if (ownOptionIds.isNotEmpty()) mapOf(uid to ownOptionIds) else emptyMap()
+                                        emit(FirestoreDocumentMappers.mergePollWithVotes(basePoll, fallbackMap, uid))
+                                    }
+                            } else {
+                                val ownMap = if (ownOptionIds.isNotEmpty()) mapOf(uid to ownOptionIds) else emptyMap()
+                                flowOf(FirestoreDocumentMappers.mergePollWithVotes(basePoll, ownMap, uid))
+                            }
+                        }
+                    }
+                    combine(pollFlows) { merged ->
+                        merged.sortedByDescending { it.createdAt.orEmpty() }
+                    }
+                }
             }
     }
 
@@ -776,9 +929,20 @@ class FirebaseTravelRepository(
             }
             expRef.set(payload.filterValues { it != null }).await()
 
-            recomputeAndSyncGroupCounters(groupId)
             if (status == "approved") {
                 features.evaluateAndDispatchBudgetAlerts(groupId)
+            } else {
+                val adminUid = groupSnap.getString("adminUid").orEmpty()
+                val coAdminUids = (groupSnap.get("coAdminUids") as? List<*>).orEmpty()
+                    .mapNotNull { it as? String }
+                createNotificationsForUsers(
+                    recipientUids = listOf(adminUid) + coAdminUids,
+                    actorUid = uid,
+                    type = "expense",
+                    title = "Pending Expense in $groupName",
+                    message = "${profile.name} added \"$safeDescription\" (${Formatters.formatCurrency(cleanAmount, currencyCode)}) awaiting approval.",
+                    groupId = groupId
+                )
             }
             logActivity(
                 groupId,
@@ -821,17 +985,31 @@ class FirebaseTravelRepository(
             val uid = requireUid()
             val profile = fetchCurrentUserProfileOrFallback(uid)
             val groupRef = db.collection("groups").document(groupId)
-            val groupName = groupRef.get().await().getString("name").orEmpty()
-            groupRef.collection("expenses").document(expenseId).update(
+            val groupSnap = getDocumentServerFirst(groupRef)
+            val group = FirestoreDocumentMappers.toTravelGroup(groupSnap, uid)
+            val expenseRef = groupRef.collection("expenses").document(expenseId)
+            val expense = FirestoreDocumentMappers.toExpense(getDocumentServerFirst(expenseRef))
+            if (!group.canApproveExpense(expense, uid)) {
+                return Result.failure(
+                    IllegalStateException("Another leader must approve an expense you created or paid for.")
+                )
+            }
+            expenseRef.update(
                 mapOf(
                     "status" to "approved",
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
-            recomputeAndSyncGroupCounters(groupId)
             features.evaluateAndDispatchBudgetAlerts(groupId)
-            logActivity(groupId, groupName, "expense", profile.name, "Approved a pending expense")
-            createSelfNotification("expense", "Expense Approved", "Balances updated for $groupName.", groupId)
+            logActivity(groupId, group.name, "expense", profile.name, "Approved a pending expense")
+            createNotificationsForUsers(
+                recipientUids = listOf(expense.createdByUid, expense.paidById),
+                actorUid = uid,
+                type = "expense",
+                title = "Expense Approved in ${group.name}",
+                message = "\"${expense.description}\" (${Formatters.formatCurrency(expense.amount, expense.currency)}) was approved by ${profile.name}.",
+                groupId = groupId
+            )
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -847,15 +1025,26 @@ class FirebaseTravelRepository(
             val profile = fetchCurrentUserProfileOrFallback(uid)
             val groupRef = db.collection("groups").document(groupId)
             val groupName = groupRef.get().await().getString("name").orEmpty()
-            groupRef.collection("expenses").document(expenseId).update(
+            val expenseRef = groupRef.collection("expenses").document(expenseId)
+            val expense = FirestoreDocumentMappers.toExpense(getDocumentServerFirst(expenseRef))
+            val trimmedReason = reason.trim().take(300)
+            expenseRef.update(
                 mapOf(
                     "status" to "rejected",
-                    "rejectionReason" to reason.trim().take(300),
+                    "rejectionReason" to trimmedReason,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
-            recomputeAndSyncGroupCounters(groupId)
-            logActivity(groupId, groupName, "expense", profile.name, "Rejected an expense: ${reason.trim()}")
+            logActivity(groupId, groupName, "expense", profile.name, "Rejected an expense: $trimmedReason")
+            val reasonSuffix = if (trimmedReason.isNotBlank()) " Reason: $trimmedReason" else ""
+            createNotificationsForUsers(
+                recipientUids = listOf(expense.createdByUid, expense.paidById),
+                actorUid = uid,
+                type = "expense",
+                title = "Expense Rejected in $groupName",
+                message = "\"${expense.description}\" (${Formatters.formatCurrency(expense.amount, expense.currency)}) was rejected by ${profile.name}.$reasonSuffix",
+                groupId = groupId
+            )
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1009,6 +1198,19 @@ class FirebaseTravelRepository(
                 profile.name,
                 "Recorded settlement of ${Formatters.formatCurrency(cleanAmount)} from $fromName to $toName"
             )
+            val otherPartyUids = when (uid) {
+                request.fromUserId -> listOf(request.toUserId)
+                request.toUserId -> listOf(request.fromUserId)
+                else -> listOf(request.fromUserId, request.toUserId)
+            }
+            createNotificationsForUsers(
+                recipientUids = otherPartyUids,
+                actorUid = uid,
+                type = "settlement",
+                title = "Settlement Recorded in $groupName",
+                message = "${profile.name} recorded a payment of ${Formatters.formatCurrency(cleanAmount)} from $fromName to $toName.",
+                groupId = groupId
+            )
             Result.success(
                 Settlement(
                     id = setRef.id,
@@ -1020,7 +1222,8 @@ class FirebaseTravelRepository(
                     amount = cleanAmount,
                     currency = Formatters.DEFAULT_CURRENCY_CODE,
                     status = "pending",
-                    note = request.note.trim().takeIf { it.isNotBlank() }
+                    note = request.note.trim().takeIf { it.isNotBlank() },
+                    createdByUid = uid
                 )
             )
         } catch (e: CancellationException) {
@@ -1037,7 +1240,17 @@ class FirebaseTravelRepository(
             val profile = fetchCurrentUserProfileOrFallback(uid)
             val groupRef = db.collection("groups").document(groupId)
             val groupName = groupRef.get().await().getString("name").orEmpty()
-            groupRef.collection("settlements").document(settlementId).update(
+            val settlementRef = groupRef.collection("settlements").document(settlementId)
+            val settlementSnap = getDocumentServerFirst(settlementRef)
+            val recipientUid = settlementSnap.getString("toUserId").orEmpty()
+            val payerUid = settlementSnap.getString("fromUserId").orEmpty()
+            val amount = (settlementSnap.get("amount") as? Number)?.toDouble() ?: 0.0
+            if (recipientUid != uid) {
+                return Result.failure(
+                    IllegalStateException("Only the payment recipient can confirm this settlement.")
+                )
+            }
+            settlementRef.update(
                 mapOf(
                     "status" to "completed",
                     "confirmedAt" to FieldValue.serverTimestamp(),
@@ -1045,12 +1258,46 @@ class FirebaseTravelRepository(
                 )
             ).await()
             logActivity(groupId, groupName, "settlement", profile.name, "Confirmed a pending settlement")
-            createSelfNotification("settlement", "Settlement Confirmed", "Balances updated in $groupName.", groupId)
+            createNotificationsForUsers(
+                recipientUids = listOf(payerUid),
+                actorUid = uid,
+                type = "settlement",
+                title = "Settlement Confirmed in $groupName",
+                message = "${profile.name} confirmed your payment of ${Formatters.formatCurrency(amount)}.",
+                groupId = groupId
+            )
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Result.failure(Exception(handleFirestoreError(e, OperationType.UPDATE, path), e))
+        }
+    }
+
+    override suspend fun cancelSettlement(groupId: String, settlementId: String): Result<Unit> {
+        val path = "groups/$groupId/settlements/$settlementId"
+        return try {
+            val uid = requireUid()
+            val profile = fetchCurrentUserProfileOrFallback(uid)
+            val groupRef = db.collection("groups").document(groupId)
+            val groupName = groupRef.get().await().getString("name").orEmpty()
+            val settlementRef = groupRef.collection("settlements").document(settlementId)
+            val settlementSnap = getDocumentServerFirst(settlementRef)
+            val status = settlementSnap.getString("status").orEmpty()
+            val creatorUid = settlementSnap.getString("createdByUid").orEmpty()
+            if (status != "pending") {
+                return Result.failure(IllegalStateException("Only pending settlements can be canceled."))
+            }
+            if (creatorUid != uid) {
+                return Result.failure(IllegalStateException("Only the member who recorded this settlement can cancel it."))
+            }
+            settlementRef.delete().await()
+            logActivity(groupId, groupName, "settlement", profile.name, "Canceled a pending settlement")
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(Exception(handleFirestoreError(e, OperationType.DELETE, path), e))
         }
     }
 
@@ -1536,13 +1783,14 @@ class FirebaseTravelRepository(
     }
 
     override suspend fun castVote(groupId: String, pollId: String, optionId: String): Result<Unit> {
-        val path = "groups/$groupId/polls/$pollId"
+        val path = "groups/$groupId/polls/$pollId/votes"
         return try {
             val uid = requireUid()
             val pollRef = db.collection("groups").document(groupId).collection("polls").document(pollId)
+            val voteRef = pollRef.collection("votes").document(uid)
             db.runTransaction { tx ->
-                val snap = tx.get(pollRef)
-                val poll = FirestoreDocumentMappers.toPoll(snap, uid)
+                val pollSnap = tx.get(pollRef)
+                val poll = FirestoreDocumentMappers.toPoll(pollSnap, uid)
                 if (poll.isExpired()) {
                     tx.update(
                         pollRef,
@@ -1551,32 +1799,41 @@ class FirebaseTravelRepository(
                     throw IllegalStateException("This poll has passed its closing time and is now closed.")
                 }
                 if (!poll.isOpen) throw IllegalStateException("This poll is already closed.")
-                if (!poll.allowMultiple && poll.userHasVoted) {
-                    throw IllegalStateException("You have already voted in this single-choice poll.")
-                }
-                val updatedOptions = poll.options.map { opt ->
-                    val voters = opt.voterUids.toMutableList()
-                    if (opt.id == optionId) {
-                        if (uid !in voters) voters.add(uid)
-                    }
-                    mapOf(
-                        "id" to opt.id,
-                        "text" to opt.text,
-                        "voterUids" to voters
-                    )
-                }
-                val allVoters = updatedOptions
-                    .flatMap { (it["voterUids"] as? List<*>)?.mapNotNull { v -> v as? String }.orEmpty() }
-                    .distinct()
 
-                tx.update(
-                    pollRef,
-                    mapOf(
-                        "options" to updatedOptions,
-                        "voterUids" to allVoters,
-                        "updatedAt" to FieldValue.serverTimestamp()
+                val existingVoteSnap = tx.get(voteRef)
+                val existingOptionIds = if (existingVoteSnap.exists()) {
+                    (existingVoteSnap.get("optionIds") as? List<*>)
+                        ?.mapNotNull { it as? String }
+                        ?.filter { it.isNotBlank() }
+                        .orEmpty()
+                } else {
+                    emptyList()
+                }
+
+                val nextOptionIds = if (poll.allowMultiple) {
+                    val mutable = existingOptionIds.toMutableList()
+                    if (optionId in mutable) {
+                        mutable.remove(optionId)
+                    } else {
+                        mutable.add(optionId)
+                    }
+                    mutable.distinct().take(10)
+                } else {
+                    listOf(optionId)
+                }
+
+                if (nextOptionIds.isEmpty()) {
+                    tx.delete(voteRef)
+                } else {
+                    tx.set(
+                        voteRef,
+                        mapOf(
+                            "userId" to uid,
+                            "optionIds" to nextOptionIds,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
                     )
-                )
+                }
             }.await()
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -1633,23 +1890,15 @@ class FirebaseTravelRepository(
             )
     }
 
-    private suspend fun recomputeAndSyncGroupCounters(groupId: String) {
-        runCatching {
-            val groupRef = db.collection("groups").document(groupId)
-            val expenses = groupRef.collection("expenses").get().await().documents
-                .map { FirestoreDocumentMappers.toExpense(it) }
-            val approvedPaise = expenses.filter { it.status == "approved" }
-                .sumOf { TravelFinanceCalculator.toPaise(it.amount) }
-            val approvedTotal = TravelFinanceCalculator.fromPaise(approvedPaise)
-            val pendingCount = expenses.count { it.status == "pending" }
-            groupRef.update(
-                mapOf(
-                    "totalExpenses" to approvedTotal,
-                    "pendingApprovalsCount" to pendingCount,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+    private suspend fun generateUniqueInviteCode(excludeCode: String = ""): String {
+        repeat(8) {
+            val candidate = FirestoreDocumentMappers.generateInviteCode()
+            if (candidate != excludeCode) {
+                val snap = runCatching { db.collection("inviteCodes").document(candidate).get().await() }.getOrNull()
+                if (snap == null || !snap.exists()) return candidate
+            }
         }
+        return FirestoreDocumentMappers.generateInviteCode()
     }
 
     private suspend fun logActivity(

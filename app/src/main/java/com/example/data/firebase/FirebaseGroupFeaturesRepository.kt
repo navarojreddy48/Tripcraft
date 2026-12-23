@@ -117,6 +117,7 @@ internal class FirebaseGroupFeaturesRepository(
             val groupName = groupRef.get().await().getString("name").orEmpty()
             val updates = mutableMapOf<String, Any?>(
                 "status" to if (completed) "completed" else "active",
+                "reopened" to !completed,
                 "completedAt" to if (completed) FieldValue.serverTimestamp() else null,
                 "updatedAt" to FieldValue.serverTimestamp()
             )

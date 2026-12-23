@@ -45,6 +45,7 @@ import com.example.ui.components.BadgeTone
 import com.example.ui.components.EmptyStateCard
 import com.example.ui.components.ErrorBanner
 import com.example.ui.components.PrimaryButton
+import com.example.ui.components.SecondaryButton
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusPill
 import com.example.ui.components.TravelCard
@@ -70,7 +71,8 @@ fun SettlementsSection(
     confirmingIds: Set<String>,
     isBusy: Boolean,
     onCreateSettlement: (String, String, Double, String) -> Unit,
-    onConfirmSettlement: (String) -> Unit
+    onConfirmSettlement: (String) -> Unit,
+    onCancelSettlement: (String) -> Unit = {}
 ) {
     var showCreateDialog by remember { mutableStateOf(false) }
     var prefillFromId by remember { mutableStateOf<String?>(null) }
@@ -95,7 +97,7 @@ fun SettlementsSection(
                     )
                 )
                 Text(
-                    text = "Balances update once per confirmed settlement on the backend",
+                    text = "Balances update once per confirmed settlement",
                     style = MaterialTheme.typography.bodySmall.copy(color = SecondaryText)
                 )
             }
@@ -222,7 +224,8 @@ fun SettlementsSection(
             )
         } else {
             pendingSettlements.forEach { item ->
-                val canConfirm = currentUserRole.canVerifyExpenses() || item.toUserId == currentUserId
+                val canConfirm = item.toUserId == currentUserId
+                val canCancel = item.createdByUid == currentUserId && !item.isCompleted
                 val isConfirming = item.id in confirmingIds
                 TravelCard {
                     Row(
@@ -257,17 +260,34 @@ fun SettlementsSection(
                             StatusPill(label = "Pending", tone = BadgeTone.WARNING)
                         }
                     }
-                    if (canConfirm) {
+                    if (canConfirm || canCancel) {
                         Spacer(Modifier.height(12.dp))
-                        PrimaryButton(
-                            text = "Confirm Payment Received",
-                            icon = Icons.Outlined.CheckCircle,
-                            isLoading = isConfirming,
-                            enabled = !isConfirming && !item.isCompleted,
-                            onClick = { onConfirmSettlement(item.id) },
+                        Row(
                             modifier = Modifier.fillMaxWidth(),
-                            testTag = "confirm_settlement_${item.id}"
-                        )
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (canConfirm) {
+                                PrimaryButton(
+                                    text = "Confirm Payment Received",
+                                    icon = Icons.Outlined.CheckCircle,
+                                    isLoading = isConfirming,
+                                    enabled = !isConfirming && !item.isCompleted,
+                                    onClick = { onConfirmSettlement(item.id) },
+                                    modifier = Modifier.weight(1f),
+                                    testTag = "confirm_settlement_${item.id}"
+                                )
+                            }
+                            if (canCancel) {
+                                SecondaryButton(
+                                    text = "Cancel",
+                                    tint = DangerRed,
+                                    enabled = !isBusy && !isConfirming,
+                                    onClick = { onCancelSettlement(item.id) },
+                                    modifier = if (canConfirm) Modifier else Modifier.fillMaxWidth(),
+                                    testTag = "cancel_settlement_${item.id}"
+                                )
+                            }
+                        }
                     }
                 }
             }

@@ -5,9 +5,11 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.firebase.OperationType
 import com.example.data.firebase.TravelDataRepository
 import com.example.data.firebase.handleFirestoreError
+import com.example.data.local.NotificationPreferences
 import com.example.data.models.ActivityLog
 import com.example.data.models.CreateGroupRequest
 import com.example.data.models.Expense
+import com.example.data.models.ExpenseStatus
 import com.example.data.models.SyncStatusMetadata
 import com.example.data.models.TravelGroup
 import com.example.data.models.UserProfile
@@ -17,6 +19,7 @@ import com.example.utils.TravelFinanceCalculator
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -50,13 +53,21 @@ data class DashboardUiState(
 
     val totalGroupExpenses: Double
         get() = TravelFinanceCalculator.fromPaise(
-            groups.sumOf { TravelFinanceCalculator.toPaise(it.totalExpenses) }
+            allExpenses
+                .filter { it.parsedStatus == ExpenseStatus.APPROVED }
+                .sumOf { TravelFinanceCalculator.toPaise(it.amount) }
         )
 
     val pendingApprovalsCount: Int
-        get() = groups
-            .filter { it.parsedUserRole.canVerifyExpenses() }
-            .sumOf { it.pendingApprovalsCount }
+        get() {
+            val verifiableGroupIds = groups
+                .filter { it.parsedUserRole.canVerifyExpenses() }
+                .map { it.id }
+                .toSet()
+            return allExpenses.count {
+                it.parsedStatus == ExpenseStatus.PENDING && it.groupId in verifiableGroupIds
+            }
+        }
 
     val upcomingTrips: List<TravelGroup>
         get() = activeGroups.ifEmpty { groups.sortedBy { it.startDate } }
@@ -65,7 +76,8 @@ data class DashboardUiState(
 @OptIn(ExperimentalCoroutinesApi::class)
 class DashboardViewModel(
     private val repository: TravelDataRepository,
-    private val networkMonitor: NetworkMonitor? = null
+    private val networkMonitor: NetworkMonitor? = null,
+    private val notificationPrefsFlow: Flow<NotificationPreferences> = flowOf(NotificationPreferences())
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(DashboardUiState())
@@ -127,7 +139,12 @@ class DashboardViewModel(
                         }
                 }
                 .onEach { groups ->
-                    _uiState.update { it.copy(isLoading = false, groups = groups) }
+                    _uiState.update { state ->
+                        state.copy(
+                            isLoading = false,
+                            groups = withComputedTotals(groups, state.allExpenses)
+                        )
+                    }
                 }
                 .map { groups -> groups.map { it.id }.sorted() }
                 .distinctUntilChanged()
@@ -159,9 +176,10 @@ class DashboardViewModel(
                     }
                 }
                 .collect { (expenses, activities) ->
-                    _uiState.update {
-                        it.copy(
+                    _uiState.update { state ->
+                        state.copy(
                             isLoading = false,
+                            groups = withComputedTotals(state.groups, expenses),
                             allExpenses = expenses,
                             recentActivities = activities
                         )
@@ -170,16 +188,37 @@ class DashboardViewModel(
         }
     }
 
+    private fun withComputedTotals(
+        groups: List<TravelGroup>,
+        expenses: List<Expense>
+    ): List<TravelGroup> {
+        if (groups.isEmpty()) return groups
+        val byGroup = expenses.groupBy { it.groupId }
+        return groups.map { group ->
+            val groupExpenses = byGroup[group.id].orEmpty()
+            val approvedPaise = groupExpenses
+                .filter { it.parsedStatus == ExpenseStatus.APPROVED }
+                .sumOf { TravelFinanceCalculator.toPaise(it.amount) }
+            val pendingCount = groupExpenses.count { it.parsedStatus == ExpenseStatus.PENDING }
+            group.copy(
+                totalExpenses = TravelFinanceCalculator.fromPaise(approvedPaise),
+                pendingApprovalsCount = pendingCount
+            )
+        }
+    }
+
     private fun observeUnreadNotifications() {
         viewModelScope.launch {
-            repository.observeNotifications()
+            val rawNotifications = repository.observeNotifications()
                 .catch { error ->
                     handleStreamError(error, "users/notifications")
                     emit(emptyList())
                 }
-                .collect { list ->
-                    _uiState.update { it.copy(unreadNotificationsCount = list.count { n -> !n.isRead }) }
-                }
+            combine(rawNotifications, notificationPrefsFlow) { list, prefs ->
+                list.count { n -> !n.isRead && prefs.allowsType(n.type) }
+            }.collect { count ->
+                _uiState.update { it.copy(unreadNotificationsCount = count) }
+            }
         }
     }
 

@@ -45,18 +45,85 @@ service cloud.firestore {
       return exists(/databases/$(database)/documents/groups/$(groupId));
     }
 
+    function groupDocAfter(groupId) {
+      return getAfter(/databases/$(database)/documents/groups/$(groupId)).data;
+    }
+
+    function groupExistsAfter(groupId) {
+      return existsAfter(/databases/$(database)/documents/groups/$(groupId));
+    }
+
     function isGroupMember(groupId) {
       return groupExists(groupId) && request.auth.uid in groupDoc(groupId).memberUids;
+    }
+
+    function isGroupMemberAfter(groupId) {
+      return groupExistsAfter(groupId) && request.auth.uid in groupDocAfter(groupId).memberUids;
     }
 
     function isGroupAdmin(groupId) {
       return groupExists(groupId) && groupDoc(groupId).adminUid == request.auth.uid;
     }
 
+    function isGroupAdminAfter(groupId) {
+      return groupExistsAfter(groupId) && groupDocAfter(groupId).adminUid == request.auth.uid;
+    }
+
     function isGroupLeader(groupId) {
       return groupExists(groupId) && (
         groupDoc(groupId).adminUid == request.auth.uid ||
         request.auth.uid in groupDoc(groupId).coAdminUids
+      );
+    }
+
+    function isOnlyGroupLeader(groupId) {
+      return groupExists(groupId) &&
+             groupDoc(groupId).adminUid == request.auth.uid &&
+             (
+               groupDoc(groupId).coAdminUids.size() == 0 ||
+               (groupDoc(groupId).coAdminUids.size() == 1 && groupDoc(groupId).adminUid in groupDoc(groupId).coAdminUids)
+             );
+    }
+
+    function pollDoc(groupId, pollId) {
+      return get(/databases/$(database)/documents/groups/$(groupId)/polls/$(pollId)).data;
+    }
+
+    function pollExists(groupId, pollId) {
+      return exists(/databases/$(database)/documents/groups/$(groupId)/polls/$(pollId));
+    }
+
+    function isPollOpenAndNotExpired(pollData) {
+      return pollData.status == 'open' &&
+             (!('closesAtMillis' in pollData) || pollData.closesAtMillis == null || pollData.closesAtMillis == 0 || request.time.toMillis() < pollData.closesAtMillis);
+    }
+
+    function isPollClosedOrExpired(pollData) {
+      return pollData.status == 'closed' ||
+             (
+               'closesAtMillis' in pollData &&
+               pollData.closesAtMillis is int &&
+               pollData.closesAtMillis > 0 &&
+               request.time.toMillis() >= pollData.closesAtMillis
+             );
+    }
+
+    function canReadOtherVotes(groupId, pollId) {
+      return pollExists(groupId, pollId) && (
+        !('resultsVisibility' in pollDoc(groupId, pollId)) ||
+        pollDoc(groupId, pollId).resultsVisibility == null ||
+        pollDoc(groupId, pollId).resultsVisibility == 'always' ||
+        (
+          pollDoc(groupId, pollId).resultsVisibility == 'after_vote' &&
+          (
+            exists(/databases/$(database)/documents/groups/$(groupId)/polls/$(pollId)/votes/$(request.auth.uid)) ||
+            isPollClosedOrExpired(pollDoc(groupId, pollId))
+          )
+        ) ||
+        (
+          pollDoc(groupId, pollId).resultsVisibility == 'after_close' &&
+          isPollClosedOrExpired(pollDoc(groupId, pollId))
+        )
       );
     }
 
@@ -95,8 +162,10 @@ service cloud.firestore {
              isValidString(data.startDate, 1, 32) &&
              isValidString(data.endDate, 1, 32) &&
              isValidString(data.inviteCode, 4, 24) &&
+             (!('lastJoinCode' in data) || data.lastJoinCode == null || isValidString(data.lastJoinCode, 4, 24)) &&
              isValidString(data.currency, 3, 8) &&
              (!('status' in data) || data.status in ['active', 'completed']) &&
+             (!('reopened' in data) || data.reopened is bool) &&
              (!('completedAt' in data) || data.completedAt == null || isValidTimestamp(data.completedAt)) &&
              isValidString(data.adminUid, 1, 128) &&
              data.autoApproveExpenses is bool &&
@@ -296,6 +365,16 @@ service cloud.firestore {
              isValidTimestamp(data.updatedAt);
     }
 
+    function isValidPollVote(data, pollData) {
+      return isValidString(data.userId, 1, 128) &&
+             data.optionIds is list &&
+             data.optionIds.size() >= 1 &&
+             data.optionIds.size() <= 10 &&
+             data.optionIds[0] is string &&
+             (pollData.allowMultiple == true || data.optionIds.size() == 1) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
     function isValidActivity(data) {
       return isValidId(data.groupId) &&
              isValidString(data.groupName, 0, 100) &&
@@ -372,7 +451,10 @@ service cloud.firestore {
                        incoming().adminUid == request.auth.uid &&
                        incoming().keys().hasAll(['groupId', 'adminUid', 'createdAt']) &&
                        incoming().keys().hasOnly(['groupId', 'adminUid', 'createdAt']) &&
-                       isValidInviteCode(incoming());
+                       isValidInviteCode(incoming()) &&
+                       groupExistsAfter(incoming().groupId) &&
+                       groupDocAfter(incoming().groupId).adminUid == request.auth.uid &&
+                       groupDocAfter(incoming().groupId).inviteCode == inviteCode;
 
       allow update: if false;
       allow delete: if isSignedIn() && isValidId(inviteCode) && existing().adminUid == request.auth.uid;
@@ -398,7 +480,7 @@ service cloud.firestore {
                        ]) &&
                        incoming().keys().hasOnly([
                          'name', 'destination', 'description', 'startDate', 'endDate',
-                         'inviteCode', 'currency', 'status', 'completedAt', 'adminUid',
+                         'inviteCode', 'currency', 'status', 'reopened', 'completedAt', 'adminUid',
                          'autoApproveExpenses', 'memberUids', 'coAdminUids', 'totalExpenses',
                          'pendingApprovalsCount', 'createdAt', 'updatedAt'
                        ]) &&
@@ -408,33 +490,26 @@ service cloud.firestore {
                        isValidId(groupId) &&
                        isValidGroup(incoming()) &&
                        incoming().adminUid == existing().adminUid &&
-                       incoming().inviteCode == existing().inviteCode &&
                        incoming().createdAt == existing().createdAt && (
-                         // Action 1: Admin updates group details, settings, status, or rosters
+                         // Action 1: Admin updates group details, settings, status, inviteCode, or rosters
                          (
                            request.auth.uid == existing().adminUid &&
                            existing().adminUid in incoming().memberUids &&
                            incoming().diff(existing()).affectedKeys().hasOnly([
                              'name', 'destination', 'description', 'startDate', 'endDate',
-                             'currency', 'status', 'completedAt',
-                             'autoApproveExpenses', 'memberUids', 'coAdminUids',
-                             'totalExpenses', 'pendingApprovalsCount', 'updatedAt'
+                             'currency', 'status', 'reopened', 'completedAt', 'inviteCode',
+                             'autoApproveExpenses', 'memberUids', 'coAdminUids', 'updatedAt'
                            ])
                          ) ||
-                         // Action 2: Group member updates group expense summary counters
-                         (
-                           request.auth.uid in existing().memberUids &&
-                           incoming().diff(existing()).affectedKeys().hasOnly([
-                             'totalExpenses', 'pendingApprovalsCount', 'updatedAt'
-                           ])
-                         ) ||
-                         // Action 3: Join group via valid invite code (adds self to memberUids only)
+                         // Action 3: Join group via valid invite code (must match existing inviteCode)
                          (
                            !(request.auth.uid in existing().memberUids) &&
                            request.auth.uid in incoming().memberUids &&
                            incoming().memberUids.size() == existing().memberUids.size() + 1 &&
                            incoming().memberUids.hasAll(existing().memberUids) &&
-                           incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt'])
+                           incoming().inviteCode == existing().inviteCode &&
+                           incoming().lastJoinCode == existing().inviteCode &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'lastJoinCode', 'updatedAt'])
                          )
                        );
 
@@ -452,9 +527,9 @@ service cloud.firestore {
                          incoming().keys().hasAll(['userId', 'name', 'email', 'role', 'createdAt', 'updatedAt']) &&
                          incoming().keys().hasOnly(['userId', 'name', 'email', 'avatarUrl', 'role', 'createdAt', 'updatedAt']) &&
                          isValidGroupMember(incoming()) &&
-                         isGroupMember(groupId) && (
-                           (request.auth.uid == memberUid && isGroupAdmin(groupId) && incoming().role == 'admin') ||
-                           (request.auth.uid == memberUid && !isGroupAdmin(groupId) && incoming().role == 'member')
+                         isGroupMemberAfter(groupId) && (
+                           (request.auth.uid == memberUid && isGroupAdminAfter(groupId) && incoming().role == 'admin') ||
+                           (request.auth.uid == memberUid && !isGroupAdminAfter(groupId) && incoming().role == 'member')
                          );
 
         allow update: if isSignedIn() &&
@@ -521,11 +596,16 @@ service cloud.firestore {
                          incoming().createdByUid == existing().createdByUid &&
                          incoming().amount == existing().amount &&
                          incoming().createdAt == existing().createdAt && (
-                           // Action 1: Admin/Co-admin approves or rejects pending expense (terminal lock)
+                           // Action 1: Admin/Co-admin approves or rejects pending expense (no self-approval unless sole leader)
                            (
                              isGroupLeader(groupId) &&
                              existing().status == 'pending' &&
                              incoming().status in ['approved', 'rejected'] &&
+                             (
+                               incoming().status == 'rejected' ||
+                               isOnlyGroupLeader(groupId) ||
+                               (request.auth.uid != existing().createdByUid && request.auth.uid != existing().paidById)
+                             ) &&
                              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'rejectionReason', 'updatedAt'])
                            ) ||
                            // Action 2: Expense creator or Leader attaches/replaces/removes receipt reference
@@ -655,10 +735,15 @@ service cloud.firestore {
                          isGroupMember(groupId) &&
                          existing().status == 'pending' &&
                          incoming().status == 'completed' &&
-                         (isGroupLeader(groupId) || request.auth.uid == existing().toUserId) &&
+                         request.auth.uid == existing().toUserId &&
                          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'confirmedAt', 'updatedAt']);
 
-        allow delete: if false;
+        allow delete: if isSignedIn() &&
+                         isValidId(groupId) &&
+                         isValidId(settlementId) &&
+                         isGroupMember(groupId) &&
+                         existing().status == 'pending' &&
+                         existing().createdByUid == request.auth.uid;
       }
 
       // 3d. Smart Itinerary (Admin & Co-admin managed, optional coordinates)
@@ -790,21 +875,14 @@ service cloud.firestore {
                          incoming().createdByUid == existing().createdByUid &&
                          incoming().createdAt == existing().createdAt &&
                          isGroupMember(groupId) && (
-                           // Action 1: Member casts vote on open, non-expired poll
-                           (
-                             existing().status == 'open' &&
-                             incoming().status == 'open' &&
-                             (!('closesAtMillis' in existing()) || existing().closesAtMillis == null || existing().closesAtMillis == 0 || request.time.toMillis() < existing().closesAtMillis) &&
-                             incoming().diff(existing()).affectedKeys().hasOnly(['options', 'voterUids', 'updatedAt'])
-                           ) ||
-                           // Action 2: Leader or poll creator closes an open poll (terminal lock)
+                           // Action 1: Leader or poll creator closes an open poll (terminal lock)
                            (
                              (isGroupLeader(groupId) || existing().createdByUid == request.auth.uid) &&
                              existing().status == 'open' &&
                              incoming().status == 'closed' &&
                              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
                            ) ||
-                           // Action 3: Any group member auto-closes an expired open poll
+                           // Action 2: Any group member auto-closes an expired open poll
                            (
                              existing().status == 'open' &&
                              incoming().status == 'closed' &&
@@ -817,6 +895,46 @@ service cloud.firestore {
                          );
 
         allow delete: if isSignedIn() && isValidId(groupId) && isValidId(pollId) && isGroupAdmin(groupId);
+
+        // 3g-i. Per-user Poll Votes (only owner can write while poll is open and not expired)
+        match /votes/{voteUid} {
+          allow get: if isSignedIn() &&
+                        isValidId(groupId) &&
+                        isValidId(pollId) &&
+                        isValidId(voteUid) &&
+                        isGroupMember(groupId) && (
+                          request.auth.uid == voteUid ||
+                          canReadOtherVotes(groupId, pollId)
+                        );
+
+          allow list: if isSignedIn() &&
+                         isValidId(groupId) &&
+                         isValidId(pollId) &&
+                         isGroupMember(groupId) &&
+                         canReadOtherVotes(groupId, pollId);
+
+          allow create, update: if isSignedIn() &&
+                                   isValidId(groupId) &&
+                                   isValidId(pollId) &&
+                                   isValidId(voteUid) &&
+                                   request.auth.uid == voteUid &&
+                                   isGroupMember(groupId) &&
+                                   pollExists(groupId, pollId) &&
+                                   isPollOpenAndNotExpired(pollDoc(groupId, pollId)) &&
+                                   incoming().userId == request.auth.uid &&
+                                   incoming().keys().hasAll(['userId', 'optionIds', 'updatedAt']) &&
+                                   incoming().keys().hasOnly(['userId', 'optionIds', 'updatedAt']) &&
+                                   isValidPollVote(incoming(), pollDoc(groupId, pollId));
+
+          allow delete: if isSignedIn() &&
+                           isValidId(groupId) &&
+                           isValidId(pollId) &&
+                           isValidId(voteUid) &&
+                           request.auth.uid == voteUid &&
+                           isGroupMember(groupId) &&
+                           pollExists(groupId, pollId) &&
+                           isPollOpenAndNotExpired(pollDoc(groupId, pollId));
+        }
       }
 
       // 3h. Activity Timeline (Append-Only)

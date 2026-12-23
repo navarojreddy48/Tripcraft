@@ -220,7 +220,8 @@ fun TravelPlannerAuthenticatedApp(
                             },
                             onImportFromPdf = {
                                 navController.navigate(TravelRoutes.pdfImport())
-                            }
+                            },
+                            onClearFeedback = dashboardViewModel::clearFeedback
                         )
                     }
 
@@ -239,7 +240,8 @@ fun TravelPlannerAuthenticatedApp(
                                 }
                             },
                             onOpenGroup = { id -> navController.navigate(TravelRoutes.groupDetails(id)) },
-                            onImportFromPdf = { navController.navigate(TravelRoutes.pdfImport()) }
+                            onImportFromPdf = { navController.navigate(TravelRoutes.pdfImport()) },
+                            onClearFeedback = dashboardViewModel::clearFeedback
                         )
                     }
 
@@ -249,7 +251,8 @@ fun TravelPlannerAuthenticatedApp(
                             onRefresh = dashboardViewModel::refreshAll,
                             onOpenGroupExpenses = { id ->
                                 navController.navigate(TravelRoutes.groupDetails(id, "EXPENSES"))
-                            }
+                            },
+                            onClearFeedback = dashboardViewModel::clearFeedback
                         )
                     }
 
@@ -260,7 +263,8 @@ fun TravelPlannerAuthenticatedApp(
                             onOpenGroupItinerary = { id ->
                                 navController.navigate(TravelRoutes.groupDetails(id, "ITINERARY"))
                             },
-                            onImportFromPdf = { navController.navigate(TravelRoutes.pdfImport()) }
+                            onImportFromPdf = { navController.navigate(TravelRoutes.pdfImport()) },
+                            onClearFeedback = dashboardViewModel::clearFeedback
                         )
                     }
 
@@ -271,7 +275,8 @@ fun TravelPlannerAuthenticatedApp(
                             notificationPrefs = notificationPrefs,
                             onUpdateProfile = profileViewModel::updateProfile,
                             onUpdateNotificationPrefs = profileViewModel::updateNotificationPrefs,
-                            onLogout = onSignOut
+                            onLogout = onSignOut,
+                            onClearFeedback = profileViewModel::clearFeedback
                         )
                     }
 
@@ -281,7 +286,8 @@ fun TravelPlannerAuthenticatedApp(
                             onRefresh = notificationsViewModel::refresh,
                             onMarkRead = notificationsViewModel::markAsRead,
                             onMarkAllRead = notificationsViewModel::markAllAsRead,
-                            onOpenGroup = { id -> navController.navigate(TravelRoutes.groupDetails(id)) }
+                            onOpenGroup = { id -> navController.navigate(TravelRoutes.groupDetails(id)) },
+                            onClearFeedback = notificationsViewModel::clearFeedback
                         )
                     }
 
@@ -304,6 +310,7 @@ fun TravelPlannerAuthenticatedApp(
                                 onSetTripCompleted = groupDetailViewModel::setTripCompleted,
                                 onSaveBudget = groupDetailViewModel::saveTripBudget,
                                 onUpdateMemberRole = groupDetailViewModel::updateMemberRole,
+                                onResetInviteCode = groupDetailViewModel::resetInviteCode,
                                 onRemoveMember = groupDetailViewModel::removeMember,
                                 onToggleAutoApprove = groupDetailViewModel::toggleAutoApproveExpenses,
                                 onAddExpense = groupDetailViewModel::addExpense,
@@ -320,6 +327,7 @@ fun TravelPlannerAuthenticatedApp(
                                 onDeleteComment = groupDetailViewModel::deleteExpenseComment,
                                 onCreateSettlement = groupDetailViewModel::createSettlement,
                                 onConfirmSettlement = groupDetailViewModel::confirmSettlement,
+                                onCancelSettlement = groupDetailViewModel::cancelSettlement,
                                 onRefreshWeather = { groupDetailViewModel.refreshWeather(force = true) },
                                 onLookupCoordinates = groupDetailViewModel::lookupCoordinates,
                                 onAddItineraryItem = groupDetailViewModel::addItineraryItem,
@@ -346,7 +354,8 @@ fun TravelPlannerAuthenticatedApp(
                                 onCreatePoll = groupDetailViewModel::createPoll,
                                 onCastVote = groupDetailViewModel::castVote,
                                 onClosePoll = groupDetailViewModel::closePoll,
-                                onImportFromPdf = { navController.navigate(TravelRoutes.pdfImport(groupId)) }
+                                onImportFromPdf = { navController.navigate(TravelRoutes.pdfImport(groupId)) },
+                                onClearFeedback = groupDetailViewModel::clearFeedback
                             )
                         }
                         GroupDetailsScreen(

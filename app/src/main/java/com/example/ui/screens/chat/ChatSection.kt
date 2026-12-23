@@ -71,7 +71,7 @@ fun ChatSection(
             )
         )
         Text(
-            text = "Messages automatically refresh from your shared Flask backend.",
+            text = "Messages sync automatically in real time.",
             style = MaterialTheme.typography.bodySmall.copy(color = SecondaryText)
         )
 

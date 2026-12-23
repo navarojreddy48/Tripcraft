@@ -113,7 +113,8 @@ fun ItineraryOverviewScreen(
     uiState: DashboardUiState,
     onRefresh: () -> Unit,
     onOpenGroupItinerary: (String) -> Unit,
-    onImportFromPdf: () -> Unit = {}
+    onImportFromPdf: () -> Unit = {},
+    onClearFeedback: () -> Unit = {}
 ) {
     LazyColumn(
         modifier = Modifier
@@ -124,7 +125,13 @@ fun ItineraryOverviewScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         if (uiState.errorMessage != null) {
-            item { ErrorBanner(message = uiState.errorMessage, onRetry = onRefresh) }
+            item {
+                ErrorBanner(
+                    message = uiState.errorMessage,
+                    onRetry = onRefresh,
+                    onDismiss = onClearFeedback
+                )
+            }
         }
 
         item {

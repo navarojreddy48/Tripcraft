@@ -200,12 +200,24 @@ data class TravelGroup(
     val memberUids: List<String> = emptyList(),
     val coAdminUids: List<String> = emptyList(),
     val status: String = "active",
+    val reopened: Boolean = false,
     val completedAt: String? = null
 ) {
     val parsedUserRole: GroupRole get() = GroupRole.fromApi(currentUserRole)
     val isCompleted: Boolean
         get() = status.equals("completed", ignoreCase = true) ||
-            (!status.equals("active_override", ignoreCase = true) && Formatters.isDatePastToday(endDate))
+            (!reopened && !status.equals("active_override", ignoreCase = true) && Formatters.isDatePastToday(endDate))
+
+    fun isOnlyLeader(userId: String): Boolean {
+        if (userId.isBlank() || userId != adminUid) return false
+        return coAdminUids.isEmpty() || (coAdminUids.size == 1 && adminUid in coAdminUids)
+    }
+
+    fun canApproveExpense(expense: Expense, userId: String, role: GroupRole = parsedUserRole): Boolean {
+        if (!role.canVerifyExpenses() || userId.isBlank()) return false
+        if (isOnlyLeader(userId)) return true
+        return expense.createdByUid != userId && expense.paidById != userId
+    }
 }
 
 data class CreateGroupRequest(
@@ -349,6 +361,7 @@ data class Settlement(
     val currency: String = Formatters.DEFAULT_CURRENCY_CODE,
     val status: String = "pending",
     val note: String? = null,
+    val createdByUid: String = "",
     val createdAt: String? = null,
     val confirmedAt: String? = null
 ) {
@@ -537,6 +550,12 @@ data class ChatMessage(
 )
 
 // --- Voting / Polls Models ---
+
+data class PollVote(
+    val userId: String = "",
+    val optionIds: List<String> = emptyList(),
+    val updatedAt: String? = null
+)
 
 data class PollOption(
     val id: String = "",

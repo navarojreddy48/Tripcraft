@@ -19,7 +19,19 @@ data class NotificationPreferences(
     val movementUpdates: Boolean = true,
     val chatMessages: Boolean = true,
     val settlementReminders: Boolean = true
-)
+) {
+    fun allowsType(type: String): Boolean {
+        val normalized = type.lowercase()
+        return when {
+            normalized.contains("expense") || normalized.contains("budget") -> expenseAlerts
+            normalized.contains("itinerary") || normalized.contains("place") -> itineraryUpdates
+            normalized.contains("movement") -> movementUpdates
+            normalized.contains("chat") || normalized.contains("message") -> chatMessages
+            normalized.contains("settlement") -> settlementReminders
+            else -> true
+        }
+    }
+}
 
 class PreferencesManager(private val context: Context) {
 

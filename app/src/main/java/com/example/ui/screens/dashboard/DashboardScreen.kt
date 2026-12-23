@@ -94,7 +94,8 @@ fun DashboardScreen(
     onNavigateToExpenses: () -> Unit,
     onNavigateToItinerary: () -> Unit,
     onNavigateToNotifications: () -> Unit,
-    onImportFromPdf: () -> Unit = {}
+    onImportFromPdf: () -> Unit = {},
+    onClearFeedback: () -> Unit = {}
 ) {
     var showCreateDialog by remember { mutableStateOf(false) }
     var showJoinDialog by remember { mutableStateOf(false) }
@@ -155,13 +156,20 @@ fun DashboardScreen(
 
         if (uiState.errorMessage != null) {
             item {
-                ErrorBanner(message = uiState.errorMessage, onRetry = onRefresh)
+                ErrorBanner(
+                    message = uiState.errorMessage,
+                    onRetry = onRefresh,
+                    onDismiss = onClearFeedback
+                )
             }
         }
 
         if (uiState.actionFeedback != null) {
             item {
-                SuccessBanner(message = uiState.actionFeedback)
+                SuccessBanner(
+                    message = uiState.actionFeedback,
+                    onDismiss = onClearFeedback
+                )
             }
         }
 

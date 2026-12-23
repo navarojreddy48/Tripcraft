@@ -152,6 +152,7 @@ data class GroupDetailActions(
     val onSetTripCompleted: (Boolean) -> Unit,
     val onSaveBudget: (Double, Map<String, Double>) -> Unit,
     val onUpdateMemberRole: (String, GroupRole) -> Unit,
+    val onResetInviteCode: () -> Unit = {},
     val onRemoveMember: (String) -> Unit,
     val onToggleAutoApprove: (Boolean) -> Unit,
     val onAddExpense: (String, Double, ExpenseCategory, String, List<String>, ReceiptAttachmentDraft?) -> Unit,
@@ -168,6 +169,7 @@ data class GroupDetailActions(
     val onDeleteComment: (String, String) -> Unit,
     val onCreateSettlement: (String, String, Double, String) -> Unit,
     val onConfirmSettlement: (String) -> Unit,
+    val onCancelSettlement: (String) -> Unit = {},
     val onRefreshWeather: () -> Unit,
     val onLookupCoordinates: (String, (Result<GeocodedLocation>) -> Unit) -> Unit,
     val onAddItineraryItem: (Int, String, String, String, String, Int, ItineraryItemType, Double?, Double?) -> Unit,
@@ -192,7 +194,8 @@ data class GroupDetailActions(
     val onCreatePoll: (String, List<String>, Boolean, Long, PollResultsVisibility) -> Unit,
     val onCastVote: (Poll, String) -> Unit,
     val onClosePoll: (String) -> Unit,
-    val onImportFromPdf: () -> Unit = {}
+    val onImportFromPdf: () -> Unit = {},
+    val onClearFeedback: () -> Unit = {}
 )
 
 @Composable
@@ -266,10 +269,17 @@ fun GroupDetailsScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 if (uiState.errorMessage != null) {
-                    ErrorBanner(message = uiState.errorMessage, onRetry = actions.onRefresh)
+                    ErrorBanner(
+                        message = uiState.errorMessage,
+                        onRetry = actions.onRefresh,
+                        onDismiss = actions.onClearFeedback
+                    )
                 }
                 if (uiState.successMessage != null) {
-                    SuccessBanner(message = uiState.successMessage)
+                    SuccessBanner(
+                        message = uiState.successMessage,
+                        onDismiss = actions.onClearFeedback
+                    )
                 }
             }
         }
@@ -325,10 +335,13 @@ fun GroupDetailsScreen(
                         GroupSectionTab.OVERVIEW -> GroupOverviewSection(
                             uiState = uiState,
                             onJumpToTab = { tab -> selectedTabIndex = tab.ordinal },
-                            onSetTripCompleted = actions.onSetTripCompleted
+                            onSetTripCompleted = actions.onSetTripCompleted,
+                            onResetInviteCode = actions.onResetInviteCode
                         )
                         GroupSectionTab.MEMBERS -> GroupMembersSection(
                             members = uiState.members,
+                            balances = uiState.balances,
+                            currency = uiState.group?.currency ?: Formatters.DEFAULT_CURRENCY_CODE,
                             currentUserId = currentUserId,
                             currentUserRole = uiState.currentUserRole,
                             isBusy = uiState.isBusy,
@@ -387,7 +400,8 @@ fun GroupDetailsScreen(
                             confirmingIds = uiState.confirmingSettlementIds,
                             isBusy = uiState.isBusy,
                             onCreateSettlement = actions.onCreateSettlement,
-                            onConfirmSettlement = actions.onConfirmSettlement
+                            onConfirmSettlement = actions.onConfirmSettlement,
+                            onCancelSettlement = actions.onCancelSettlement
                         )
                         GroupSectionTab.ANALYTICS -> AnalyticsSection(
                             analytics = uiState.analytics,
@@ -437,7 +451,8 @@ fun GroupDetailsScreen(
 private fun GroupOverviewSection(
     uiState: GroupDetailUiState,
     onJumpToTab: (GroupSectionTab) -> Unit,
-    onSetTripCompleted: (Boolean) -> Unit
+    onSetTripCompleted: (Boolean) -> Unit,
+    onResetInviteCode: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
     val group = uiState.group
@@ -543,6 +558,17 @@ private fun GroupOverviewSection(
                             )
                         }
                     }
+                }
+                if (currentUserRole.canManageRoles()) {
+                    Spacer(Modifier.height(8.dp))
+                    SecondaryButton(
+                        text = "Reset invite code",
+                        icon = Icons.Outlined.Replay,
+                        enabled = !uiState.isBusy,
+                        onClick = onResetInviteCode,
+                        modifier = Modifier.fillMaxWidth(),
+                        testTag = "reset_invite_code_button"
+                    )
                 }
             }
 
@@ -857,6 +883,8 @@ private fun PermissionLine(label: String, granted: Boolean) {
 @Composable
 private fun GroupMembersSection(
     members: List<GroupMember>,
+    balances: List<com.example.data.models.MemberBalance>,
+    currency: String,
     currentUserId: String,
     currentUserRole: GroupRole,
     isBusy: Boolean,
@@ -864,6 +892,7 @@ private fun GroupMembersSection(
     onRemoveMember: (String) -> Unit
 ) {
     val isAdmin = currentUserRole.canManageRoles()
+    var memberPendingRemoval by remember { mutableStateOf<GroupMember?>(null) }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         SectionHeader(title = "Group Members (${members.size})")
@@ -917,7 +946,7 @@ private fun GroupMembersSection(
                                 testTag = "member_role_btn_${member.userId}"
                             )
                             IconButton(
-                                onClick = { onRemoveMember(member.userId) },
+                                onClick = { memberPendingRemoval = member },
                                 enabled = !isBusy,
                                 modifier = Modifier.testTag("remove_member_${member.userId}")
                             ) {
@@ -932,6 +961,59 @@ private fun GroupMembersSection(
                 }
             }
         }
+    }
+
+    memberPendingRemoval?.let { target ->
+        val netBalance = balances.firstOrNull { it.userId == target.userId }?.netBalance ?: 0.0
+        val hasNonZeroBalance = kotlin.math.abs(netBalance) > 0.01
+        val balanceDirection = if (netBalance > 0.0) {
+            "is owed ${Formatters.formatCurrency(kotlin.math.abs(netBalance), currency)}"
+        } else {
+            "owes ${Formatters.formatCurrency(kotlin.math.abs(netBalance), currency)}"
+        }
+        AlertDialog(
+            onDismissRequest = { memberPendingRemoval = null },
+            containerColor = CardBackground,
+            title = {
+                Text(
+                    text = "Remove ${target.name}?",
+                    color = MainText
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "${target.name} will be removed from the group and the invite code will be rotated so they cannot rejoin with the old code.",
+                        color = SecondaryText
+                    )
+                    if (hasNonZeroBalance) {
+                        Text(
+                            text = "Warning: This member has an unsettled balance and $balanceDirection. Please settle up before or after removing them.",
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                color = DangerRed,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                PrimaryButton(
+                    text = "Remove",
+                    enabled = !isBusy,
+                    onClick = {
+                        memberPendingRemoval = null
+                        onRemoveMember(target.userId)
+                    },
+                    testTag = "confirm_remove_member_button"
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { memberPendingRemoval = null }) {
+                    Text("Cancel", color = SecondaryText)
+                }
+            }
+        )
     }
 }
 

@@ -155,7 +155,7 @@ private fun PollCard(
     onClose: () -> Unit
 ) {
     val totalVotes = poll.totalVotes.coerceAtLeast(poll.options.sumOf { it.voteCount })
-    val canVote = poll.isOpen && (poll.allowMultiple || !poll.userHasVoted)
+    val canVote = poll.isOpen
     val showResults = poll.canViewResults()
     val isExpired = poll.isExpired()
 
@@ -322,7 +322,7 @@ private fun PollCard(
         if (!poll.allowMultiple && poll.userHasVoted && poll.isOpen) {
             Spacer(Modifier.height(6.dp))
             Text(
-                text = "You have voted in this single-choice poll.",
+                text = "Tap another option to change your vote while this poll is open.",
                 style = MaterialTheme.typography.labelSmall.copy(color = PrimaryIndigo)
             )
         }

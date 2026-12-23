@@ -124,14 +124,15 @@ object FirestoreDocumentMappers {
             currentUserRole = derivedRole,
             autoApproveExpenses = doc.boolField("autoApproveExpenses", false),
             memberCount = memberUids.size.coerceAtLeast(1),
-            totalExpenses = doc.doubleField("totalExpenses", 0.0),
-            pendingApprovalsCount = doc.intField("pendingApprovalsCount", 0),
+            totalExpenses = 0.0,
+            pendingApprovalsCount = 0,
             currency = doc.stringField("currency", Formatters.DEFAULT_CURRENCY_CODE)
                 .ifBlank { Formatters.DEFAULT_CURRENCY_CODE },
             adminUid = adminUid,
             memberUids = memberUids,
             coAdminUids = coAdminUids,
             status = doc.stringField("status", "active"),
+            reopened = doc.boolField("reopened", false),
             completedAt = doc.timestampIso("completedAt")
         )
     }
@@ -234,6 +235,7 @@ object FirestoreDocumentMappers {
                 .ifBlank { Formatters.DEFAULT_CURRENCY_CODE },
             status = doc.stringField("status", "pending"),
             note = doc.getString("note")?.takeIf { it.isNotBlank() },
+            createdByUid = doc.stringField("createdByUid"),
             createdAt = doc.timestampIso("createdAt"),
             confirmedAt = doc.timestampIso("confirmedAt")
         )
@@ -371,6 +373,39 @@ object FirestoreDocumentMappers {
             totalVotes = totalVotes,
             userHasVoted = currentUid in voterUids || parsedOptions.any { it.votedByMe },
             options = parsedOptions
+        )
+    }
+
+    /**
+     * Combines legacy embedded option.voterUids with per-user vote documents stored under
+     * polls/{pollId}/votes/{uid}. Subcollection vote documents take precedence per uid so
+     * users can change their votes cleanly while old polls remain readable.
+     */
+    fun mergePollWithVotes(
+        basePoll: Poll,
+        subcollectionVotes: Map<String, List<String>>,
+        currentUid: String
+    ): Poll {
+        if (subcollectionVotes.isEmpty()) return basePoll
+        val mergedOptions = basePoll.options.map { opt ->
+            val embeddedMinusOverridden = opt.voterUids.filter { it !in subcollectionVotes }
+            val subVoters = subcollectionVotes.entries
+                .filter { (_, chosenIds) -> opt.id in chosenIds }
+                .map { it.key }
+            val combinedVoters = (embeddedMinusOverridden + subVoters).distinct()
+            opt.copy(
+                voteCount = combinedVoters.size,
+                votedByMe = currentUid in combinedVoters,
+                voterUids = combinedVoters
+            )
+        }
+        val userVotedInSubcollection = subcollectionVotes[currentUid]?.isNotEmpty() == true
+        return basePoll.copy(
+            totalVotes = mergedOptions.sumOf { it.voteCount },
+            userHasVoted = userVotedInSubcollection ||
+                (currentUid !in subcollectionVotes && basePoll.userHasVoted) ||
+                mergedOptions.any { it.votedByMe },
+            options = mergedOptions
         )
     }
 

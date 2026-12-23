@@ -4,7 +4,6 @@ import android.util.Log
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestoreException
-import org.json.JSONArray
 import org.json.JSONObject
 
 enum class OperationType {
@@ -21,20 +20,7 @@ fun handleFirestoreError(
     operationType: OperationType,
     path: String?
 ): String {
-    val auth = Firebase.auth
-    val user = auth.currentUser
-
-    val providerArray = JSONArray()
-    user?.providerData?.forEach { info ->
-        providerArray.put(
-            JSONObject().apply {
-                put("providerId", info.providerId)
-                put("displayName", info.displayName)
-                put("email", info.email)
-                put("photoUrl", info.photoUrl?.toString())
-            }
-        )
-    }
+    val isSignedIn = Firebase.auth.currentUser != null
 
     val firestoreException = generateSequence(error) { it.cause }
         .filterIsInstance<FirebaseFirestoreException>()
@@ -45,16 +31,7 @@ fun handleFirestoreError(
         put("code", firestoreException?.code?.name ?: error::class.java.simpleName)
         put("operationType", operationType.name.lowercase())
         put("path", path ?: "")
-        put(
-            "authInfo",
-            JSONObject().apply {
-                put("userId", user?.uid)
-                put("email", user?.email)
-                put("emailVerified", user?.isEmailVerified)
-                put("isAnonymous", user?.isAnonymous)
-                put("providerInfo", providerArray)
-            }
-        )
+        put("isSignedIn", isSignedIn)
     }
 
     Log.e("FirestoreError", errInfo.toString(), error)
@@ -94,7 +71,7 @@ private fun contextualPermissionMessage(path: String?, operationType: OperationT
         normalized.contains("/expenses") ->
             "You do not have permission to modify this expense. Verify your role and expense status."
         normalized.contains("/settlements") ->
-            "Only the recipient, Admin, or Co-admin can confirm this settlement."
+            "Only the payment recipient can confirm this settlement."
         else ->
             "You do not have permission to perform this action."
     }

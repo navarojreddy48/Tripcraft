@@ -10,11 +10,14 @@ import com.example.data.local.PreferencesManager
 import com.example.data.models.AppNotification
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -27,7 +30,8 @@ data class NotificationsUiState(
 )
 
 class NotificationsViewModel(
-    private val repository: TravelDataRepository
+    private val repository: TravelDataRepository,
+    private val notificationPrefsFlow: Flow<NotificationPreferences> = flowOf(NotificationPreferences())
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(NotificationsUiState())
@@ -39,7 +43,7 @@ class NotificationsViewModel(
 
     private fun observeNotifications() {
         viewModelScope.launch {
-            repository.observeNotifications()
+            val rawNotifications = repository.observeNotifications()
                 .catch { error ->
                     val firestoreException = generateSequence(error) { it.cause }
                         .filterIsInstance<FirebaseFirestoreException>()
@@ -53,19 +57,25 @@ class NotificationsViewModel(
                     _uiState.update { it.copy(isLoading = false, errorMessage = message) }
                     emit(emptyList())
                 }
-                .collect { items ->
-                    _uiState.update {
-                        it.copy(
-                            isLoading = false,
-                            notifications = items,
-                            unreadCount = items.count { n -> !n.isRead }
-                        )
-                    }
+            combine(rawNotifications, notificationPrefsFlow) { items, prefs ->
+                items.filter { prefs.allowsType(it.type) }
+            }.collect { filtered ->
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        notifications = filtered,
+                        unreadCount = filtered.count { n -> !n.isRead }
+                    )
                 }
+            }
         }
     }
 
     fun refresh() {
+        _uiState.update { it.copy(errorMessage = null) }
+    }
+
+    fun clearFeedback() {
         _uiState.update { it.copy(errorMessage = null) }
     }
 

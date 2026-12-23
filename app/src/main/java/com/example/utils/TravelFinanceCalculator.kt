@@ -103,17 +103,40 @@ object TravelFinanceCalculator {
         }.sortedByDescending { it.netBalance }
     }
 
-    fun computeSettlementSuggestions(balances: List<MemberBalance>): List<SettlementSuggestion> {
+    fun computeSettlementSuggestions(
+        balances: List<MemberBalance>,
+        settlements: List<Settlement> = emptyList()
+    ): List<SettlementSuggestion> {
         data class Ledger(val userId: String, val name: String, var amountPaise: Long)
 
-        val debtors = balances
-            .map { Ledger(it.userId, it.name, -toPaise(it.netBalance)) }
+        val pendingAdjPaise = mutableMapOf<String, Long>()
+        val nameById = mutableMapOf<String, String>()
+        balances.forEach { nameById[it.userId] = it.name }
+
+        for (s in settlements.filterNot { it.isCompleted }) {
+            val amountP = toPaise(s.amount)
+            pendingAdjPaise[s.fromUserId] = (pendingAdjPaise[s.fromUserId] ?: 0L) + amountP
+            pendingAdjPaise[s.toUserId] = (pendingAdjPaise[s.toUserId] ?: 0L) - amountP
+            if (s.fromUserId !in nameById) nameById[s.fromUserId] = s.fromUserName
+            if (s.toUserId !in nameById) nameById[s.toUserId] = s.toUserName
+        }
+
+        val adjustedNetPaise = mutableMapOf<String, Long>()
+        balances.forEach { b ->
+            adjustedNetPaise[b.userId] = toPaise(b.netBalance) + (pendingAdjPaise[b.userId] ?: 0L)
+        }
+        pendingAdjPaise.forEach { (uid, delta) ->
+            if (uid !in adjustedNetPaise) adjustedNetPaise[uid] = delta
+        }
+
+        val debtors = adjustedNetPaise
+            .map { (uid, netP) -> Ledger(uid, nameById[uid].orEmpty().ifBlank { "Traveler" }, -netP) }
             .filter { it.amountPaise > 1L }
             .sortedByDescending { it.amountPaise }
             .toMutableList()
 
-        val creditors = balances
-            .map { Ledger(it.userId, it.name, toPaise(it.netBalance)) }
+        val creditors = adjustedNetPaise
+            .map { (uid, netP) -> Ledger(uid, nameById[uid].orEmpty().ifBlank { "Traveler" }, netP) }
             .filter { it.amountPaise > 1L }
             .sortedByDescending { it.amountPaise }
             .toMutableList()
