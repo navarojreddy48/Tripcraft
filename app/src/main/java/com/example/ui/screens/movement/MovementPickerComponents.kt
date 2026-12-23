@@ -1,7 +1,7 @@
 package com.example.ui.screens.movement
 
 import android.content.Intent
-import android.net.Uri
+import androidx.core.net.toUri
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -30,8 +30,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material.icons.automirrored.outlined.EventNote
 import androidx.compose.material.icons.outlined.Directions
-import androidx.compose.material.icons.outlined.EventNote
 import androidx.compose.material.icons.outlined.Flag
 import androidx.compose.material.icons.outlined.FreeBreakfast
 import androidx.compose.material.icons.outlined.Info
@@ -158,9 +158,9 @@ fun MovementRoutePreviewCard(
 
                         val padX = 36.dp.toPx()
                         val padY = 24.dp.toPx()
-                        val minLat = minOf(originLat!!, destLat!!)
+                        val minLat = minOf(originLat, destLat)
                         val maxLat = maxOf(originLat, destLat)
-                        val minLng = minOf(originLng!!, destLng!!)
+                        val minLng = minOf(originLng, destLng)
                         val maxLng = maxOf(originLng, destLng)
                         val spanLat = (maxLat - minLat).takeIf { it > 0.0005 } ?: 0.01
                         val spanLng = (maxLng - minLng).takeIf { it > 0.0005 } ?: 0.01
@@ -276,7 +276,7 @@ fun MovementRoutePreviewCard(
                             destLng = destLng
                         )
                         runCatching {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                            context.startActivity(Intent(Intent.ACTION_VIEW, url.toUri()))
                         }
                     },
                     testTag = "movement_google_maps_button"
@@ -379,15 +379,15 @@ fun StartMovementSheet(
             if (!isOnline) {
                 ErrorBanner(message = "You appear to be offline. Reconnect to start a group movement.")
             }
-            if (validationError != null) {
-                ErrorBanner(message = validationError!!)
+            validationError?.let { err ->
+                ErrorBanner(message = err)
             }
 
             if (!defaults.hasAnyItinerary) {
                 EmptyStateCard(
                     title = "No itinerary destinations yet",
                     description = "Add stops to your group itinerary first so movement legs stay linked to your planned schedule.",
-                    icon = Icons.Outlined.EventNote,
+                    icon = Icons.AutoMirrored.Outlined.EventNote,
                     primaryActionLabel = "Open Itinerary",
                     onPrimaryAction = {
                         onDismiss()
@@ -447,15 +447,15 @@ fun StartMovementSheet(
                     leadingIcon = Icons.Outlined.Flag,
                     iconTint = PrimaryIndigo,
                     isRecommended = selectedDestination != null &&
-                        selectedDestination?.id == recommendedForCurrentOrigin?.id,
+                        selectedDestination.id == recommendedForCurrentOrigin?.id,
                     onClick = { pickerModeName = StopPickerMode.DESTINATION.name },
                     testTag = "movement_to_selector"
                 )
 
                 // Movement Details Preview
                 if (selectedOrigin != null && selectedDestination != null && !sameLocationSelected) {
-                    val dest = selectedDestination!!
-                    val origin = selectedOrigin!!
+                    val dest = selectedDestination
+                    val origin = selectedOrigin
                     TravelCard(
                         containerColor = PrimaryIndigoSoft.copy(alpha = 0.55f),
                         borderColor = PrimaryIndigoBorder,

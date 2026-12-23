@@ -1,6 +1,6 @@
 package com.example.utils
 
-import android.net.Uri
+import androidx.core.net.toUri
 
 object ValidationUtils {
     private val EMAIL_REGEX = Regex("^[A-Za-z0-9+_.-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$")
@@ -22,7 +22,7 @@ object ValidationUtils {
         val trimmed = rawUrl.trim()
         if (trimmed.isBlank()) return false
         val uri = try {
-            Uri.parse(trimmed)
+            trimmed.toUri()
         } catch (_: Exception) {
             return false
         }

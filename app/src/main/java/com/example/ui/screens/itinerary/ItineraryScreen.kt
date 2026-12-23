@@ -1,7 +1,8 @@
 package com.example.ui.screens.itinerary
 
 import android.content.Intent
-import android.net.Uri
+import androidx.core.net.toUri
+import java.util.Locale
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -836,7 +837,7 @@ private fun ItineraryItemCard(
                             IconButton(
                                 onClick = {
                                     val url = "https://www.google.com/maps/dir/?api=1&destination=${item.latitude},${item.longitude}"
-                                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, url.toUri())) }
                                 },
                                 modifier = Modifier.size(34.dp)
                             ) {
@@ -852,7 +853,7 @@ private fun ItineraryItemCard(
                 }
                 if (item.hasCoordinates) {
                     Text(
-                        text = "Map pin: ${String.format("%.4f", item.latitude)}, ${String.format("%.4f", item.longitude)}",
+                        text = "Map pin: ${String.format(Locale.US, "%.4f", item.latitude)}, ${String.format(Locale.US, "%.4f", item.longitude)}",
                         style = MaterialTheme.typography.labelSmall.copy(color = SuccessGreen)
                     )
                 }

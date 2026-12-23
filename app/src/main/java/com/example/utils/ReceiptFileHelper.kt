@@ -8,6 +8,7 @@ import android.media.ExifInterface
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Base64
+import androidx.core.graphics.scale
 import com.example.data.models.ReceiptAttachmentDraft
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -151,11 +152,9 @@ object ReceiptFileHelper {
             1f
         )
         val resized = if (scale < 1f) {
-            Bitmap.createScaledBitmap(
-                oriented,
+            oriented.scale(
                 (oriented.width * scale).toInt().coerceAtLeast(1),
-                (oriented.height * scale).toInt().coerceAtLeast(1),
-                true
+                (oriented.height * scale).toInt().coerceAtLeast(1)
             )
         } else {
             oriented

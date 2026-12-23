@@ -3,6 +3,7 @@ package com.example.utils
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import androidx.core.content.edit
 import com.example.BuildConfig
 import com.google.firebase.FirebaseApp
 import com.google.firebase.appcheck.FirebaseAppCheck
@@ -36,9 +37,9 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                     Context.MODE_PRIVATE
                 )
                 // Synchronous commit() ensures DebugAppCheckProviderFactory reads the token immediately.
-                prefs.edit()
-                    .putString(DEBUG_SECRET_KEY, debugToken)
-                    .commit()
+                prefs.edit(commit = true) {
+                    putString(DEBUG_SECRET_KEY, debugToken)
+                }
                 Log.d(TAG, "App Check debug secret configured successfully.")
             } else {
                 Log.w(TAG, "No debug token found in Intent extra.")

@@ -41,6 +41,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -94,16 +95,45 @@ fun ChatSection(
             msg.id.ifBlank { "${msg.senderId}_${msg.createdAt}_${msg.content.hashCode()}" }
         }
     }
+    val scrollTracker = remember {
+        object {
+            var lastObservedNewestKey: String? = null
+            var shouldScrollForIncoming = false
+            var isAutoScrollingToNewest = false
+        }
+    }
+
+    SideEffect {
+        val currentKey = newestMessageKey
+        val previousKey = scrollTracker.lastObservedNewestKey
+        if (currentKey != previousKey) {
+            if (currentKey == null) {
+                scrollTracker.shouldScrollForIncoming = false
+            } else if (previousKey != null) {
+                if (isAtNewest || scrollTracker.isAutoScrollingToNewest) {
+                    scrollTracker.shouldScrollForIncoming = true
+                }
+            }
+            scrollTracker.lastObservedNewestKey = currentKey
+        }
+    }
 
     LaunchedEffect(newestMessageKey) {
         val currentKey = newestMessageKey ?: return@LaunchedEffect
         val previousKey = lastNewestMessageKey
         lastNewestMessageKey = currentKey
         if (previousKey != null && currentKey != previousKey) {
-            if (pendingScrollToNewest || isAtNewest) {
-                listState.animateScrollToItem(0)
-            }
+            val shouldScroll = pendingScrollToNewest || scrollTracker.shouldScrollForIncoming
             pendingScrollToNewest = false
+            scrollTracker.shouldScrollForIncoming = false
+            if (shouldScroll) {
+                scrollTracker.isAutoScrollingToNewest = true
+                try {
+                    listState.animateScrollToItem(0)
+                } finally {
+                    scrollTracker.isAutoScrollingToNewest = false
+                }
+            }
         }
     }
 

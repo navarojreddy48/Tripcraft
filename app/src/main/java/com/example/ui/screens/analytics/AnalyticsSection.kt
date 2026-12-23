@@ -10,8 +10,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AccountBalanceWallet
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.HourglassTop
+import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
 import androidx.compose.material.icons.outlined.PieChart
-import androidx.compose.material.icons.outlined.ReceiptLong
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -54,8 +54,9 @@ fun AnalyticsSection(
         ?: approvedExpenses.sumOf { it.amount }
 
     val categorySlices = remember(analytics, approvedExpenses) {
-        val raw = if (!analytics?.categoryBreakdown.isNullOrEmpty()) {
-            analytics!!.categoryBreakdown.map { it.category to it.amount }
+        val categories = analytics?.categoryBreakdown
+        val raw = if (!categories.isNullOrEmpty()) {
+            categories.map { it.category to it.amount }
         } else {
             approvedExpenses
                 .groupBy { it.parsedCategory.label }
@@ -72,8 +73,9 @@ fun AnalyticsSection(
     }
 
     val memberSlices = remember(analytics, approvedExpenses) {
-        val raw = if (!analytics?.memberSpending.isNullOrEmpty()) {
-            analytics!!.memberSpending.map { it.name to it.amount }
+        val members = analytics?.memberSpending
+        val raw = if (!members.isNullOrEmpty()) {
+            members.map { it.name to it.amount }
         } else {
             approvedExpenses
                 .groupBy { it.paidByName.ifBlank { "Member" } }
@@ -123,7 +125,7 @@ fun AnalyticsSection(
             MetricSummaryTile(
                 label = "Approved Items",
                 value = (analytics?.approvedCount ?: approvedExpenses.size).toString(),
-                icon = Icons.Outlined.ReceiptLong,
+                icon = Icons.AutoMirrored.Outlined.ReceiptLong,
                 accentColor = SuccessGreen,
                 accentSoft = SuccessSoft,
                 modifier = Modifier.weight(1f)

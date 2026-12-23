@@ -7,8 +7,10 @@ import com.example.data.models.MovementRecord
 import com.example.data.models.StartMovementRequest
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
-import java.time.LocalDate
-import java.time.temporal.ChronoUnit
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Locale
+import java.util.TimeZone
 import kotlin.math.roundToInt
 
 data class MovementRouteEstimate(
@@ -117,10 +119,10 @@ object MovementItineraryPlanner {
         if (nonEmptyDays.isEmpty()) return 1
 
         // 1. If the trip has a valid start date and today falls on an existing itinerary day, prefer it
-        val startDate = parseLocalDateOrNull(tripStartDateIso)
-        val today = parseLocalDateOrNull(todayIso) ?: runCatching { LocalDate.now() }.getOrNull()
-        if (startDate != null && today != null) {
-            val offsetDay = ChronoUnit.DAYS.between(startDate, today).toInt() + 1
+        val startDay = parseEpochDayOrNull(tripStartDateIso)
+        val today = parseEpochDayOrNull(todayIso) ?: currentLocalEpochDay()
+        if (startDay != null) {
+            val offsetDay = (today - startDay).toInt() + 1
             if (nonEmptyDays.any { it.dayNumber == offsetDay }) {
                 return offsetDay
             }
@@ -407,11 +409,33 @@ object MovementItineraryPlanner {
         return current + future + earlier
     }
 
-    private fun parseLocalDateOrNull(iso: String?): LocalDate? {
+    private fun parseEpochDayOrNull(iso: String?): Long? {
         if (iso.isNullOrBlank()) return null
         val candidate = iso.trim().take(10)
-        return runCatching { LocalDate.parse(candidate) }.getOrNull()
+        if (!ISO_DATE_REGEX.matches(candidate)) return null
+        val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
+            isLenient = false
+            timeZone = TimeZone.getTimeZone("UTC")
+        }
+        val parsed = runCatching { sdf.parse(candidate) }.getOrNull() ?: return null
+        return Math.floorDiv(parsed.time, MILLIS_PER_DAY)
     }
+
+    private fun currentLocalEpochDay(): Long {
+        val local = Calendar.getInstance()
+        val utc = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
+            clear()
+            set(
+                local.get(Calendar.YEAR),
+                local.get(Calendar.MONTH),
+                local.get(Calendar.DAY_OF_MONTH)
+            )
+        }
+        return Math.floorDiv(utc.timeInMillis, MILLIS_PER_DAY)
+    }
+
+    private val ISO_DATE_REGEX = Regex("^\\d{4}-\\d{2}-\\d{2}$")
+    private const val MILLIS_PER_DAY = 86_400_000L
 
     private fun normalizePlaceKey(value: String): String {
         return value.trim().lowercase().replace(Regex("\\s+"), " ")

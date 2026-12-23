@@ -22,8 +22,8 @@ import androidx.compose.material.icons.outlined.DoneAll
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.Groups
 import androidx.compose.material.icons.outlined.Handshake
+import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
 import androidx.compose.material.icons.outlined.NotificationsNone
-import androidx.compose.material.icons.outlined.ReceiptLong
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -212,7 +212,7 @@ private fun NotificationRow(
 private fun notificationIconFor(type: String): ImageVector {
     val t = type.lowercase()
     return when {
-        "expense" in t -> Icons.Outlined.ReceiptLong
+        "expense" in t -> Icons.AutoMirrored.Outlined.ReceiptLong
         "settlement" in t -> Icons.Outlined.Handshake
         "itinerary" in t || "place" in t -> Icons.Outlined.Explore
         "movement" in t -> Icons.Outlined.DirectionsBus

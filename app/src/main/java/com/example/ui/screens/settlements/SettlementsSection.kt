@@ -43,6 +43,7 @@ import com.example.data.models.GroupRole
 import com.example.data.models.MemberBalance
 import com.example.data.models.Settlement
 import com.example.data.models.SettlementSuggestion
+import java.util.Locale
 import com.example.ui.components.BadgeTone
 import com.example.ui.components.EmptyStateCard
 import com.example.ui.components.ErrorBanner
@@ -207,7 +208,7 @@ fun SettlementsSection(
                             onClick = {
                                 prefillFromId = suggestion.fromUserId
                                 prefillToId = suggestion.toUserId
-                                prefillAmount = String.format("%.2f", suggestion.amount)
+                                prefillAmount = String.format(Locale.US, "%.2f", suggestion.amount)
                                 showCreateDialog = true
                             }
                         )

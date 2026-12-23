@@ -636,7 +636,7 @@ class FirebaseTravelRepository(
             } else {
                 val memberSnap = memberDocRef.get().await()
                 if (!memberSnap.exists()) {
-                    val isAdmin = existingGroupTry?.getString("adminUid") == uid
+                    val isAdmin = existingGroupTry.getString("adminUid") == uid
                     val memberPayload = mapOf<String, Any?>(
                         "userId" to uid,
                         "name" to profile.name,

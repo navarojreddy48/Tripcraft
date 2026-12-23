@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import com.example.ui.theme.ChartAmber
 import com.example.ui.theme.ChartEmerald
 import com.example.ui.theme.ChartIndigo
+import java.util.Locale
 import com.example.ui.theme.ChartRose
 import com.example.ui.theme.ChartSky
 import com.example.ui.theme.ChartViolet
@@ -173,7 +174,7 @@ fun InteractiveDonutChart(
                 if (selected != null) {
                     val pct = (selected.amount / total) * 100.0
                     Text(
-                        text = String.format("%.1f%%", pct),
+                        text = String.format(Locale.getDefault(), "%.1f%%", pct),
                         style = MaterialTheme.typography.labelSmall.copy(
                             color = selected.color,
                             fontWeight = FontWeight.Bold
@@ -222,7 +223,7 @@ fun InteractiveDonutChart(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "${Formatters.formatCurrency(slice.amount)} (${String.format("%.0f%%", pct)})",
+                        text = "${Formatters.formatCurrency(slice.amount)} (${String.format(Locale.getDefault(), "%.0f%%", pct)})",
                         style = MaterialTheme.typography.labelMedium.copy(
                             color = if (isSelected) slice.color else SecondaryText,
                             fontWeight = FontWeight.SemiBold

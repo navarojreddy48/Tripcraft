@@ -19,8 +19,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.outlined.CloudOff
+import androidx.compose.material.icons.automirrored.outlined.EventNote
 import androidx.compose.material.icons.outlined.DirectionsBus
-import androidx.compose.material.icons.outlined.EventNote
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Schedule
@@ -183,7 +183,7 @@ fun MovementSection(
                 } else {
                     "Once your Admin or Co-admin adds itinerary destinations and starts a transit leg, live status appears here."
                 },
-                icon = Icons.Outlined.EventNote,
+                icon = Icons.AutoMirrored.Outlined.EventNote,
                 primaryActionLabel = if (canManage) "Open Itinerary" else null,
                 onPrimaryAction = if (canManage) onOpenItinerary else null
             )

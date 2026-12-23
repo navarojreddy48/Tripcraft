@@ -24,15 +24,15 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.AccountBalanceWallet
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CalendarMonth
+import androidx.compose.material.icons.automirrored.outlined.FactCheck
+import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
 import androidx.compose.material.icons.outlined.Explore
-import androidx.compose.material.icons.outlined.FactCheck
 import androidx.compose.material.icons.outlined.GroupAdd
 import androidx.compose.material.icons.outlined.Groups
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.LocationOn
 import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.PictureAsPdf
-import androidx.compose.material.icons.outlined.ReceiptLong
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -142,7 +142,7 @@ fun DashboardScreen(
                         )
                         if (!user?.email.isNullOrBlank()) {
                             Text(
-                                text = user?.email.orEmpty(),
+                                text = user.email,
                                 style = MaterialTheme.typography.bodySmall.copy(color = SecondaryText),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -207,7 +207,7 @@ fun DashboardScreen(
                     MetricSummaryTile(
                         label = "Pending Approvals",
                         value = uiState.pendingApprovalsCount.toString(),
-                        icon = Icons.Outlined.FactCheck,
+                        icon = Icons.AutoMirrored.Outlined.FactCheck,
                         accentColor = WarningAmber,
                         accentSoft = WarningSoft,
                         modifier = Modifier.weight(1f)
@@ -258,7 +258,7 @@ fun DashboardScreen(
             ) {
                 QuickActionTile(
                     label = "Add Expense",
-                    icon = Icons.Outlined.ReceiptLong,
+                    icon = Icons.AutoMirrored.Outlined.ReceiptLong,
                     onClick = onNavigateToExpenses,
                     modifier = Modifier
                         .weight(1f)

@@ -37,8 +37,8 @@ import androidx.compose.material.icons.outlined.CurrencyRupee
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
 import androidx.compose.material.icons.outlined.Image
-import androidx.compose.material.icons.outlined.ReceiptLong
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
@@ -202,7 +202,7 @@ fun ExpensesOverviewScreen(
                 EmptyStateCard(
                     title = "No expenses found",
                     description = "Select a travel group to record shared expenses in ₹ (INR). Only approved expenses affect group balances.",
-                    icon = Icons.Outlined.ReceiptLong
+                    icon = Icons.AutoMirrored.Outlined.ReceiptLong
                 )
             }
         } else {
@@ -792,7 +792,7 @@ fun ExpenseCard(
                 if (expense.hasReceipt && onViewReceipt != null) {
                     SecondaryButton(
                         text = "View Receipt",
-                        icon = Icons.Outlined.ReceiptLong,
+                        icon = Icons.AutoMirrored.Outlined.ReceiptLong,
                         onClick = onViewReceipt,
                         modifier = Modifier.weight(1f),
                         testTag = "view_receipt_${expense.id}"
@@ -1093,7 +1093,7 @@ fun AddExpenseDialog(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = receiptDraft!!.fileName,
+                                        text = receiptDraft.fileName,
                                         style = MaterialTheme.typography.labelMedium.copy(
                                             color = MainText,
                                             fontWeight = FontWeight.SemiBold
@@ -1102,7 +1102,7 @@ fun AddExpenseDialog(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = Formatters.formatFileSize(receiptDraft!!.sizeBytes),
+                                        text = Formatters.formatFileSize(receiptDraft.sizeBytes),
                                         style = MaterialTheme.typography.labelSmall.copy(color = PrimaryIndigo)
                                     )
                                 }
@@ -1148,7 +1148,7 @@ fun AddExpenseDialog(
                             )
                         }
                     }
-                } else if (existingExpense?.hasReceipt == true) {
+                } else if (existingExpense.hasReceipt) {
                     Text(
                         text = "Existing receipt (${existingExpense.receiptFileName.orEmpty().ifBlank { "attached" }}) will be kept. Manage it from the card.",
                         style = MaterialTheme.typography.labelSmall.copy(color = SecondaryText)

@@ -30,14 +30,14 @@ import androidx.compose.material.icons.outlined.DirectionsBus
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Emergency
 import androidx.compose.material.icons.automirrored.outlined.ExitToApp
+import androidx.compose.material.icons.automirrored.outlined.FactCheck
+import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
 import androidx.compose.material.icons.outlined.Explore
-import androidx.compose.material.icons.outlined.FactCheck
 import androidx.compose.material.icons.outlined.Groups
 import androidx.compose.material.icons.outlined.Handshake
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.LocationOn
 import androidx.compose.material.icons.outlined.PersonRemove
-import androidx.compose.material.icons.outlined.ReceiptLong
 import androidx.compose.material.icons.outlined.Replay
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Share
@@ -578,7 +578,7 @@ private fun GroupOverviewSection(
             if (!group?.description.isNullOrBlank()) {
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    text = group!!.description,
+                    text = group.description,
                     style = MaterialTheme.typography.bodyMedium.copy(color = SecondaryText)
                 )
             }
@@ -601,7 +601,7 @@ private fun GroupOverviewSection(
                                 style = MaterialTheme.typography.labelSmall.copy(color = PrimaryIndigo)
                             )
                             Text(
-                                text = group!!.inviteCode,
+                                text = group.inviteCode,
                                 style = MaterialTheme.typography.titleMedium.copy(
                                     color = MainText,
                                     fontWeight = FontWeight.Bold
@@ -712,7 +712,7 @@ private fun GroupOverviewSection(
                 } else {
                     memberCount.toString()
                 },
-                icon = if (summary.totalBudget > 0.0) Icons.Outlined.ReceiptLong else Icons.Outlined.Groups,
+                icon = if (summary.totalBudget > 0.0) Icons.AutoMirrored.Outlined.ReceiptLong else Icons.Outlined.Groups,
                 accentColor = if (summary.remainingBudget < 0.0) DangerRed else PrimaryIndigo,
                 accentSoft = PrimaryIndigoSoft,
                 modifier = Modifier.weight(1f)
@@ -725,7 +725,7 @@ private fun GroupOverviewSection(
             MetricSummaryTile(
                 label = "Pending Approvals",
                 value = pendingExpenses.toString(),
-                icon = Icons.Outlined.FactCheck,
+                icon = Icons.AutoMirrored.Outlined.FactCheck,
                 accentColor = WarningAmber,
                 accentSoft = WarningSoft,
                 modifier = Modifier.weight(1f)
@@ -1403,7 +1403,7 @@ fun ActivityTimelineSection(activities: List<ActivityLog>) {
 private fun activityIconFor(type: String): ImageVector {
     val t = type.lowercase()
     return when {
-        "expense" in t || "budget" in t -> Icons.Outlined.ReceiptLong
+        "expense" in t || "budget" in t -> Icons.AutoMirrored.Outlined.ReceiptLong
         "settlement" in t -> Icons.Outlined.Handshake
         "itinerary" in t || "place" in t || "meal" in t -> Icons.Outlined.Explore
         "movement" in t -> Icons.Outlined.DirectionsBus

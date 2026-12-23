@@ -1,7 +1,7 @@
 package com.example.ui.screens.emergency
 
 import android.content.Intent
-import android.net.Uri
+import androidx.core.net.toUri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -221,7 +221,7 @@ fun EmergencyContactsSection(
                             text = "Call ${contact.phoneNumber}",
                             onClick = {
                                 // Safe zero-permission dialer launch (ACTION_DIAL — never ACTION_CALL)
-                                val dialIntent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:${contact.phoneNumber.trim()}"))
+                                val dialIntent = Intent(Intent.ACTION_DIAL, "tel:${contact.phoneNumber.trim()}".toUri())
                                 runCatching { context.startActivity(dialIntent) }
                             },
                             icon = Icons.Outlined.Call,

@@ -2,6 +2,7 @@ package com.example.ui.screens.map
 
 import android.content.Intent
 import android.net.Uri
+import androidx.core.net.toUri
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -216,7 +217,7 @@ fun ItineraryMapSection(
                             if (waypoints.isNotBlank()) append("&waypoints=${Uri.encode(waypoints)}")
                         }
                         runCatching {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(uri)))
+                            context.startActivity(Intent(Intent.ACTION_VIEW, uri.toUri()))
                         }
                     }
                 )
@@ -266,7 +267,7 @@ fun ItineraryMapSection(
                             onClick = {
                                 val url = "https://www.google.com/maps/dir/?api=1&destination=${selectedStop.latitude},${selectedStop.longitude}"
                                 runCatching {
-                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, url.toUri()))
                                 }
                             },
                             icon = Icons.Outlined.Directions,
@@ -346,7 +347,7 @@ fun ItineraryMapSection(
                             }
                         }
                     }
-                    if (legDistanceKm != null && legMinutes != null && nextItem != null) {
+                    if (legDistanceKm != null && legMinutes != null) {
                         Spacer(Modifier.height(8.dp))
                         Surface(shape = RoundedCornerShape(10.dp), color = SurfaceSubtle) {
                             Row(
@@ -419,7 +420,7 @@ fun ItineraryMapSection(
                                     val query = Uri.encode("${item.title} ${item.location}".trim())
                                     runCatching {
                                         context.startActivity(
-                                            Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/maps/search/?api=1&query=$query"))
+                                            Intent(Intent.ACTION_VIEW, "https://www.google.com/maps/search/?api=1&query=$query".toUri())
                                         )
                                     }
                                 },
